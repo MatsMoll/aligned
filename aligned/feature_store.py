@@ -71,6 +71,7 @@ from aligned.validation.interface import PolarsValidator, Validator
 
 if TYPE_CHECKING:
     from aligned.sources.random_source import FillMode
+    from aligned.contracts.store import TableStore, ContractModelStore
 
 logger = logging.getLogger(__name__)
 
@@ -167,8 +168,10 @@ class ContractStore:
         models: dict[str, ModelSchema],
         vector_indexes: dict[str, ModelSchema] | None = None,
         sources: dict[FeatureLocation, BatchDataSource] | None = None,
+        online_sources: dict[FeatureLocation, BatchDataSource] | None = None,
     ) -> None:
         self.vector_indexes = vector_indexes or {}
+        self.online_sources = online_sources or {}
         self.feature_views = feature_views
         self.models = models
         if sources is not None:
@@ -212,7 +215,7 @@ class ContractStore:
 
     @staticmethod
     def with_contracts(
-        *contracts: FeatureViewWrapper | ModelContractWrapper,
+        *contracts: FeatureViewWrapper | ModelContractWrapper | type,
     ) -> ContractStore:
         store = ContractStore.empty()
         for contract in contracts:
@@ -225,7 +228,7 @@ class ContractStore:
 
     @staticmethod
     def from_contracts(
-        contracts: list[FeatureViewWrapper | ModelContractWrapper],
+        contracts: Sequence[FeatureViewWrapper | ModelContractWrapper | type],
     ) -> ContractStore:
         store = ContractStore.empty()
         for contract in contracts:
@@ -326,6 +329,7 @@ class ContractStore:
             self.models,
             sources=sources,
             vector_indexes=self.vector_indexes,
+            online_sources={},
         )
 
     def source_for(self, location: ConvertableToLocation) -> BatchDataSource | None:
@@ -778,7 +782,15 @@ class ContractStore:
             )
             raise ConfigurationError(missing_config_error)
 
-    def model(self, model: str | ModelContractWrapper) -> ModelFeatureStore:
+    @overload
+    def model(self, model: str | ModelContractWrapper) -> ModelFeatureStore: ...
+
+    @overload
+    def model(self, model: type[T]) -> "ContractModelStore[T]": ...
+
+    def model(
+        self, model: str | ModelContractWrapper | type
+    ) -> "ModelFeatureStore | ContractModelStore":
         """
         Selects a model for easy of use.
 
@@ -790,12 +802,28 @@ class ContractStore:
         Returns:
             ModelFeatureStore: A new store that contains the selected model
         """
+        from aligned.contracts.decorators import aligned_meta
+
+        meta = aligned_meta(model)
+        if meta is not None:
+            from aligned.contracts.store import ContractModelStore
+
+            if meta.kind != "model":
+                raise ValueError(
+                    f"'{meta.contract.__name__}' is a table contract, use `store.table(...)` instead."
+                )
+            if meta.name not in self.models:
+                self.add(meta.contract)
+            return ContractModelStore(
+                meta.contract, ModelFeatureStore(self.models[meta.name], self)
+            )
+
         if isinstance(model, ModelContractWrapper):
             name = model.location.name
         else:
             name = model
 
-        return ModelFeatureStore(self.models[name], self)
+        return ModelFeatureStore(self.models[name], self)  # type: ignore
 
     def vector_index(self, name: str | ModelContractWrapper) -> VectorIndexStore:
         if isinstance(name, ModelContractWrapper):
@@ -1094,7 +1122,7 @@ class ContractStore:
 
         del self.sources[location]
 
-    def add(self, contract: FeatureViewWrapper | ModelContractWrapper) -> None:
+    def add(self, contract: FeatureViewWrapper | ModelContractWrapper | type) -> None:
         """
         Adds a feature view or a model contract
 
@@ -1111,10 +1139,91 @@ class ContractStore:
             store.add(MyFeatures)
             ```
         """
+        from aligned.contracts.decorators import aligned_meta
+
+        meta = aligned_meta(contract)
+        if meta is not None:
+            wrapper = meta.wrapper()
+            if isinstance(wrapper, FeatureViewWrapper):
+                self.add_feature_view(wrapper)
+            else:
+                self.add_model(wrapper)
+            if meta.online is not None:
+                self.online_sources[meta.location] = meta.online
+            return
+
         if isinstance(contract, FeatureViewWrapper):
             self.add_feature_view(contract)
         else:
-            self.add_model(contract)
+            self.add_model(contract)  # type: ignore
+
+    def table(self, contract: type[T]) -> "TableStore[T]":
+        """
+        Selects a table contract declared with `aligned.contracts.table`.
+
+        ```python
+        trips = await store.table(Trip).all().to_polars()
+        rows: list[Trip] = await store.table(Trip).all().to_models()
+        ```
+        """
+        from aligned.contracts.store import TableStore
+        from aligned.contracts.decorators import require_meta
+
+        meta = require_meta(contract)
+        if meta.kind != "table":
+            raise ValueError(
+                f"'{contract.__name__}' is a model contract, use `store.model(...)` instead."
+            )
+        if meta.name not in self.feature_views:
+            self.add(contract)
+        return TableStore(contract, self.feature_view(meta.name))
+
+    def online(self) -> ContractStore:
+        """
+        A store that reads from the online sources where they are defined,
+        and from the regular sources otherwise.
+        """
+        sources = copy(self.sources)
+        sources.update(self.online_sources)
+        return ContractStore(
+            feature_views=self.feature_views,
+            models=self.models,
+            vector_indexes=self.vector_indexes,
+            sources=sources,
+            online_sources=self.online_sources,
+        )
+
+    def use_source(
+        self,
+        contract: ConvertableToLocation | type,
+        source: BatchDataSource | BatchSourceable | ConvertableToRetrievalJob,
+        online: bool = False,
+    ) -> ContractStore:
+        """
+        Returns a new store where `contract` reads and writes to a different source.
+        E.g. to use local files in development and a database in production.
+
+        Args:
+            online: If the online source should be changed, rather than the regular source.
+        """
+        location = convert_to_location(contract)  # type: ignore
+        if not online:
+            return self.update_source_for(location, source)  # type: ignore
+
+        new_online = copy(self.online_sources)
+        if isinstance(source, BatchDataSource):
+            new_online[location] = source
+        elif isinstance(source, pl.DataFrame):
+            new_online[location] = InMemorySource(source)
+        else:
+            new_online[location] = InMemorySource.from_values(source)  # type: ignore
+        return ContractStore(
+            feature_views=self.feature_views,
+            models=self.models,
+            vector_indexes=self.vector_indexes,
+            sources=self.sources,
+            online_sources=new_online,
+        )
 
     def add_feature_view(
         self, feature_view: FeatureView | FeatureViewWrapper | CompiledFeatureView
@@ -1233,7 +1342,10 @@ class ContractStore:
                 new_source[location] = InMemorySource.from_values(source)  # type: ignore
 
         return ContractStore(
-            feature_views=self.feature_views, models=self.models, sources=new_source
+            feature_views=self.feature_views,
+            models=self.models,
+            sources=new_source,
+            online_sources=self.online_sources,
         )
 
     def model_features_for(self, view_name: str) -> set[str]:

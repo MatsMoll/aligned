@@ -97,6 +97,10 @@ class InMemorySource(
     async def upsert(self, job: RetrievalJob, request: RetrievalRequest) -> None:
         values = await job.to_lazy_polars()
 
+        if not self.data.columns:
+            self.data = values.collect()
+            return
+
         self.data = upsert_on_column(
             sorted(request.entity_names),
             new_data=values,

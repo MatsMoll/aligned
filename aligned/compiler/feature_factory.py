@@ -105,6 +105,8 @@ class TargetProbability:
     of_value: Any
     target: CanBeClassificationLabel
     _name: str | None = None
+    dtype: FeatureType | None = None
+    "The probability data type. Defaults to `FeatureType.floating_point()`"
 
     def __hash__(self) -> int:
         return self._name.__hash__()
@@ -116,7 +118,9 @@ class TargetProbability:
         assert self._name, "Missing the name of the feature"
         return ClassTargetProbability(
             outcome=LiteralValue.from_value(self.of_value),
-            feature=Feature(self._name, dtype=FeatureType.floating_point()),
+            feature=Feature(
+                self._name, dtype=self.dtype or FeatureType.floating_point()
+            ),
         )
 
 

@@ -683,6 +683,13 @@ def convert_to_location(location: ConvertableToLocation) -> FeatureLocation:
     if isinstance(location, str):
         return FeatureLocation.from_string(location)
 
+    if isinstance(location, type):
+        from aligned.contracts.decorators import aligned_meta
+
+        meta = aligned_meta(location)
+        if meta is not None:
+            return meta.location
+
     return location.location
 
 
