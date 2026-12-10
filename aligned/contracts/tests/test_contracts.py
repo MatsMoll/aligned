@@ -130,9 +130,11 @@ def compiled_model(contract: type) -> ModelSchema:
 
 
 def store() -> ContractStore:
-    return ContractStore.with_contracts(
+    contract_store = ContractStore.with_contracts(
         Trip, LongTripLabel, EtaPrediction, LongTripPrediction
     )
+    # A fresh online source per store, so tests do not share predictions
+    return contract_store.use_source(EtaPrediction, InMemorySource.empty(), online=True)
 
 
 # ---------------------------------------------------------------------------
@@ -472,7 +474,13 @@ async def test_store_online_and_evaluate() -> None:
     ).height == 1
 
     metrics = await eta.evaluation().metrics()
-    assert metrics.columns[:2] == ["model_version", "n"]
+    assert metrics.columns[:5] == [
+        "model_version",
+        "n_predictions",
+        "n_labeled",
+        "label_coverage",
+        "n",
+    ]
     by_version = {row["model_version"]: row for row in metrics.to_dicts()}
     assert set(by_version) == {"linear-1", "v2"}
     # Ground truths are 120, 900 and 500 seconds
@@ -855,7 +863,7 @@ async def test_online_evaluation_with_shadow_model() -> None:
 
     # Serving: one prediction per request, written to the online source
     for trip_id in [1, 2, 3]:
-        await eta.predict_one({"trip_id": trip_id}, store_online=True)
+        await eta.predict_one({"trip_id": trip_id}, store_method="upsert")
 
     # A shadow model predicts the same entities under its own version
     await eta.predict(
@@ -875,3 +883,196 @@ async def test_online_evaluation_with_shadow_model() -> None:
 
     # Nothing was written to the offline output source
     assert (await eta.evaluation().to_polars()).is_empty()
+
+
+# ---------------------------------------------------------------------------
+# Store methods, online evaluation, repeated events and label coverage
+# ---------------------------------------------------------------------------
+
+DAY = timedelta(days=1)
+T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+@table(
+    source=InMemorySource(pl.DataFrame({"user_id": [1, 2, 3], "n_orders": [5, 1, 0]}))
+)
+class User(BaseModel):
+    user_id: Annotated[int, EntityKey()]
+    n_orders: int
+
+
+# Repeated events: a churn label is observed for the same user multiple times
+churn_labels = pl.DataFrame(
+    {
+        "user_id": [1, 1, 2],
+        "churned": [False, True, False],
+        "observed_at": [T0 + DAY, T0 + 3 * DAY, T0 + 2 * DAY],
+    }
+)
+
+
+@table(source=InMemorySource(churn_labels))
+class ChurnLabel(BaseModel):
+    user_id: Annotated[int, EntityKey()]
+    churned: bool
+    observed_at: Annotated[datetime, EventTimestamp()]
+
+
+@model(inputs=[col(User).n_orders], output_source=InMemorySource.empty())
+class ChurnPrediction(BaseModel):
+    user_id: Annotated[int, EntityKey()]
+    churned: Annotated[bool, Classification(col(ChurnLabel).churned)]
+    model_version: Annotated[str, ModelVersion()]
+    predicted_at: Annotated[datetime, PredictedAt()]
+
+
+async def churn_store() -> ContractStore:
+    contract_store = ContractStore.with_contracts(User, ChurnLabel, ChurnPrediction)
+    predictions = pl.DataFrame(
+        {
+            "user_id": [1, 1, 2, 3, 1],
+            "churned": [False, True, False, True, True],
+            "model_version": ["v1", "v1", "v1", "v1", "v2"],
+            # v2 only predicts after every label was observed
+            "predicted_at": [T0, T0 + 2 * DAY, T0 + DAY, T0, T0 + 4 * DAY],
+        }
+    )
+    await contract_store.insert_into(
+        require_meta(ChurnPrediction).location, predictions
+    )
+    return contract_store
+
+
+@pytest.mark.asyncio
+async def test_store_methods_upsert_and_append() -> None:
+    contract_store = store()
+    eta = contract_store.model(EtaPrediction)
+
+    for _ in range(2):
+        await eta.predict_one({"trip_id": 1}, store_method="append")
+    online = contract_store.online().model(EtaPrediction).base
+    assert (await online.all_predictions().to_polars()).height == 2
+
+    upsert_store = store()
+    upserting = upsert_store.model(EtaPrediction)
+    for _ in range(2):
+        await upserting.predict_one({"trip_id": 1}, store_method="upsert")
+    upsert_online = upsert_store.online().model(EtaPrediction).base
+    assert (await upsert_online.all_predictions().to_polars()).height == 1
+
+    # Batch predictions can also choose
+    await upserting.predict({"trip_id": [1, 2]}).append_online()
+    assert (await upsert_online.all_predictions().to_polars()).height == 3
+
+    with pytest.raises(ValueError, match="has no online source"):
+        await (
+            store()
+            .model(LongTripPrediction)
+            .predict_one(
+                {"trip_id": 1, "distance_km": 1.0},
+                using=long_trip_classifier,
+                store_method="upsert",
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_online_evaluation_reads_ground_truth_offline() -> None:
+    # The online trip source only has the latest feature values, and no ground truth
+    online_trips = trip_data.with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("duration_s")
+    )
+    contract_store = store().use_source(Trip, online_trips, online=True)
+    eta = contract_store.model(EtaPrediction)
+
+    await eta.predict({"trip_id": [1, 2, 3]}).upsert_online()
+
+    online = await eta.evaluation(predictions="online").metrics()
+    assert online["duration_s_n"].to_list() == [3]
+    assert online["n_predictions"].to_list() == [3]
+
+    # Reading everything from the online sources finds no ground truths
+    all_online = contract_store.online().model(EtaPrediction)
+    assert (await all_online.evaluation().to_polars()).is_empty()
+
+    # Nothing was written offline
+    assert (await eta.evaluation().to_polars()).is_empty()
+
+
+@pytest.mark.asyncio
+async def test_evaluation_handles_repeated_events() -> None:
+    churn = (await churn_store()).model(ChurnPrediction)
+
+    evaluation = (await churn.evaluation().to_polars()).sort("user_id", "observed_at")
+    # Every label is matched with the latest prediction made before it
+    assert evaluation.select(
+        "user_id", "model_version", "churned", "churned__truth"
+    ).to_dicts() == [
+        {
+            "user_id": 1,
+            "model_version": "v1",
+            "churned": False,
+            "churned__truth": False,
+        },
+        {"user_id": 1, "model_version": "v1", "churned": True, "churned__truth": True},
+        {
+            "user_id": 2,
+            "model_version": "v1",
+            "churned": False,
+            "churned__truth": False,
+        },
+    ]
+
+    # Backtests match every label with the latest prediction per version, at any time
+    backtest = await churn.evaluation(prediction_before_truth=False).to_polars()
+    assert dict(backtest.group_by("model_version").len().iter_rows()) == {
+        "v1": 3,
+        "v2": 2,
+    }
+
+
+@pytest.mark.asyncio
+async def test_label_coverage() -> None:
+    churn = (await churn_store()).model(ChurnPrediction)
+
+    coverage = await churn.evaluation().coverage()
+    assert coverage.to_dicts() == [
+        # User 3 never got a label
+        {
+            "model_version": "v1",
+            "n_predictions": 4,
+            "n_labeled": 3,
+            "label_coverage": 0.75,
+        },
+        # Predicted after every label was observed
+        {
+            "model_version": "v2",
+            "n_predictions": 1,
+            "n_labeled": 0,
+            "label_coverage": 0.0,
+        },
+    ]
+
+    metrics = await churn.evaluation().metrics()
+    rows = {row["model_version"]: row for row in metrics.to_dicts()}
+    assert rows["v1"]["label_coverage"] == 0.75
+    assert rows["v1"]["n"] == 3
+    # Versions without any ground truth are still reported
+    assert rows["v2"]["n"] == 0
+    assert rows["v2"]["churned_accuracy"] is None
+
+    overall = await churn.evaluation().metrics(by=None)
+    assert overall["n_predictions"].to_list() == [5]
+
+    # Only predictions made in the window are counted
+    window = await churn.evaluation().between(T0 + DAY, T0 + 5 * DAY).coverage(by=None)
+    assert window["n_predictions"].to_list() == [3]
+
+    # Grouping by ground truth columns can not include coverage
+    by_truth = await churn.evaluation().metrics(by="churned__truth")
+    assert "label_coverage" not in by_truth.columns
+
+    with pytest.raises(
+        ValueError, match="Coverage can only be grouped by prediction columns"
+    ):
+        await churn.evaluation().coverage(by="churned__truth")

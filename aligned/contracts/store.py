@@ -276,13 +276,40 @@ class PredictionResult(Generic[T]):
         return df
 
     async def upsert_online(self) -> pl.DataFrame:
-        "Upserts the predictions into the model's online source."
+        """
+        Upserts the predictions into the model's online source, keeping the latest
+        prediction per entity and model version. Suited for serving predictions in an application.
+        """
         df = await self.to_polars()
-        await self._model_store._write(df, mode="online")
+        await self._model_store._write(df, mode="upsert", online=True)
         return df
+
+    async def append_online(self) -> pl.DataFrame:
+        """
+        Appends the predictions to the model's online source, keeping every prediction.
+        Suited for analytics and evaluation, as no history is lost.
+        """
+        df = await self.to_polars()
+        await self._model_store._write(df, mode="insert", online=True)
+        return df
+
+    async def write_online(self, method: StoreMethod) -> pl.DataFrame:
+        "Writes the predictions to the online source with either `upsert` or `append`."
+        if method == "upsert":
+            return await self.upsert_online()
+        if method == "append":
+            return await self.append_online()
+        raise ValueError(
+            f"Unknown store method '{method}'. Expected 'upsert' or 'append'."
+        )
 
 
 Predictor = Callable[[pl.DataFrame], Any]
+
+# How predictions are written to the online source.
+# - `upsert`: keep the latest prediction per entity and model version. Suited for applications.
+# - `append`: keep every prediction. Suited for analytics and evaluation.
+StoreMethod = Literal["upsert", "append"]
 
 
 @dataclass
@@ -654,7 +681,7 @@ class ContractModelStore(Generic[T]):
         version: str | None,
         inputs: str | None,
         rename: dict[str, str] | None,
-        store_online: bool,
+        store_method: StoreMethod | None,
     ) -> pl.DataFrame:
         names = self.input_names(inputs)
         entities = pl.DataFrame(rows)
@@ -676,8 +703,8 @@ class ContractModelStore(Generic[T]):
         result = self.predict(
             entities, using=using, version=version, inputs=inputs, rename=rename
         )
-        if store_online:
-            return await result.upsert_online()
+        if store_method is not None:
+            return await result.write_online(store_method)
         return await result.to_polars()
 
     @overload
@@ -689,7 +716,7 @@ class ContractModelStore(Generic[T]):
         version: str | None = None,
         inputs: str | None = None,
         rename: dict[str, str] | None = None,
-        store_online: bool = False,
+        store_method: StoreMethod | None = None,
     ) -> T: ...
 
     @overload
@@ -701,7 +728,7 @@ class ContractModelStore(Generic[T]):
         version: str | None = None,
         inputs: str | None = None,
         rename: dict[str, str] | None = None,
-        store_online: bool = False,
+        store_method: StoreMethod | None = None,
     ) -> dict[str, Any]: ...
 
     async def predict_one(
@@ -712,7 +739,7 @@ class ContractModelStore(Generic[T]):
         version: str | None = None,
         inputs: str | None = None,
         rename: dict[str, str] | None = None,
-        store_online: bool = False,
+        store_method: StoreMethod | None = None,
     ) -> T | dict[str, Any]:
         """
         Predicts one row, and returns an instance of the output contract.
@@ -723,10 +750,18 @@ class ContractModelStore(Generic[T]):
         ```python
         pred = await store.model(EtaPrediction).predict_one(Trip(id=1, distance_km=4.2, ...))
         pred = await store.model(EtaPrediction).predict_one({"trip_id": 1})
+
+        # Serve the latest prediction per entity, or keep every prediction for analytics
+        pred = await store.model(EtaPrediction).predict_one({"trip_id": 1}, store_method="upsert")
         ```
+
+        Args:
+            store_method: Writes the prediction to the online source.
+                `upsert` keeps the latest prediction per entity and model version,
+                while `append` keeps every prediction. `None` does not store the prediction.
         """
         df = await self._predict_rows(
-            [self._merge_rows(rows)], using, version, inputs, rename, store_online
+            [self._merge_rows(rows)], using, version, inputs, rename, store_method
         )
         if as_dict:
             return df.to_dicts()[0]
@@ -742,7 +777,7 @@ class ContractModelStore(Generic[T]):
         version: str | None = None,
         inputs: str | None = None,
         rename: dict[str, str] | None = None,
-        store_online: bool = False,
+        store_method: StoreMethod | None = None,
     ) -> list[T]: ...
 
     @overload
@@ -755,7 +790,7 @@ class ContractModelStore(Generic[T]):
         version: str | None = None,
         inputs: str | None = None,
         rename: dict[str, str] | None = None,
-        store_online: bool = False,
+        store_method: StoreMethod | None = None,
     ) -> list[dict[str, Any]]: ...
 
     async def predict_many(
@@ -767,14 +802,14 @@ class ContractModelStore(Generic[T]):
         version: str | None = None,
         inputs: str | None = None,
         rename: dict[str, str] | None = None,
-        store_online: bool = False,
+        store_method: StoreMethod | None = None,
     ) -> list[T] | list[dict[str, Any]]:
         "Predicts multiple rows. Each row can be a dict, a contract instance, or a tuple of them."
         merged = [
             self._merge_rows(row if isinstance(row, tuple) else (row,)) for row in rows
         ]
         df = await self._predict_rows(
-            merged, using, version, inputs, rename, store_online
+            merged, using, version, inputs, rename, store_method
         )
         if as_dict:
             return df.to_dicts()
@@ -783,19 +818,20 @@ class ContractModelStore(Generic[T]):
     # -- Writing ------------------------------------------------------------------
 
     async def _write(
-        self, df: pl.DataFrame, mode: Literal["insert", "upsert", "online"]
+        self,
+        df: pl.DataFrame,
+        mode: Literal["insert", "upsert"],
+        online: bool = False,
     ) -> None:
         location = self.meta.location
         store = self.store
-        if mode == "online":
+        if online:
             if location not in store.online_sources:
                 raise ValueError(
                     f"'{self.contract.__name__}' has no online source. Set `online=...` in the @model decorator."
                 )
-            await store.online().upsert_into(location, df)
-            return
-
-        if location not in store.sources:
+            store = store.online()
+        elif location not in store.sources:
             raise ValueError(
                 f"'{self.contract.__name__}' has no output source. Set `output_source=...` in the @model decorator."
             )
@@ -824,20 +860,35 @@ class ContractModelStore(Generic[T]):
         """
         return TrainingData(self, inputs=inputs, entities=entities)
 
-    def evaluation(self, prediction_before_truth: bool = True) -> Evaluation[T]:
+    def evaluation(
+        self,
+        prediction_before_truth: bool = True,
+        predictions: Literal["offline", "online"] = "offline",
+    ) -> Evaluation[T]:
         """
         Joins the stored predictions with the ground truths.
 
+        Every ground truth row is matched with the latest prediction per model version
+        made before the ground truth's event timestamp. Entities with repeated events,
+        e.g. a daily churn label per user, are therefore evaluated once per event.
+
         ```python
         metrics = await store.model(EtaPrediction).evaluation().metrics()
+
+        # Predictions served from the online source, ground truths from the offline source
+        metrics = await store.model(EtaPrediction).evaluation(predictions="online").metrics()
         ```
 
         Args:
             prediction_before_truth: Only evaluate predictions made before the ground truth's
                 event timestamp. Disable it to evaluate backfilled predictions.
+            predictions: Where to read the predictions from. Ground truths are always read
+                from the offline sources.
         """
         return Evaluation(
-            TrainingData(self), prediction_before_truth=prediction_before_truth
+            TrainingData(self),
+            prediction_before_truth=prediction_before_truth,
+            predictions=predictions,
         )
 
 
@@ -1088,7 +1139,19 @@ class TrainingData(Generic[T]):
         return self.job().train_test_validate(train_size, validate_size)
 
 
+@dataclass
+class _Evaluated:
+    predictions: pl.DataFrame
+    truth: pl.DataFrame
+    truth_ts: str | None
+    joined: pl.DataFrame
+
+
 TRUTH_SUFFIX = "__truth"
+PREDICTION_ROW = "__prediction_row"
+TRUTH_ROW = "__truth_row"
+LABELED_AT = "__labeled_at"
+IS_LABELED = "__is_labeled"
 
 
 @dataclass
@@ -1098,6 +1161,9 @@ class Evaluation(Generic[T]):
     prediction_before_truth: bool = True
     features: tuple[ColumnRef[Any], ...] = ()
     "Extra columns from other contracts, joined onto every row"
+
+    predictions: Literal["offline", "online"] = "offline"
+    "Where to read the predictions from"
 
     @property
     def meta(self) -> ContractMeta:
@@ -1129,90 +1195,263 @@ class Evaluation(Generic[T]):
         refs = tuple(as_column_ref(column) for column in columns)
         return replace(self, features=(*self.features, *refs))
 
+    @property
+    def version_column(self) -> str | None:
+        return next((spec.name for spec in self.meta.fields_with(m.ModelVersion)), None)
+
+    @property
+    def predicted_at_column(self) -> str | None:
+        return next((spec.name for spec in self.meta.fields_with(m.PredictedAt)), None)
+
     async def to_polars(self) -> pl.DataFrame:
         """
         Predictions joined with their ground truths.
+
+        Every ground truth row is matched with the latest prediction per model version
+        made before the ground truth's event timestamp, or the latest prediction at all
+        when `prediction_before_truth=False`. Ground truths without a matching prediction,
+        and rows where every ground truth is missing, are removed.
+
         Ground truth columns that collide with a prediction column get a `__truth` suffix.
-        Rows where every ground truth is missing are removed.
-
-        Only the latest prediction per entity and model version, made before the ground truth
-        event timestamp, is kept.
         """
-        model_store = self.ground_truth.model_store
-        predictions = await self._predictions()
-        truth = await self.ground_truth.ground_truths()
-
-        version_column = next(
-            (spec.name for spec in self.meta.fields_with(m.ModelVersion)), None
-        )
-        predicted_at = next(
-            (spec.name for spec in self.meta.fields_with(m.PredictedAt)), None
-        )
-
-        if self.model_versions and version_column:
-            predictions = predictions.filter(
-                pl.col(version_column).is_in(self.model_versions)
-            )
-
-        keys = model_store.entity_names
-        truth_df = truth.frame.rename(
-            {
-                column: f"{column}{TRUTH_SUFFIX}"
-                for column in truth.frame.columns
-                if column in predictions.columns and column not in keys
-            }
-        )
-        df = predictions.join(truth_df, on=keys, how="inner")
-
-        truth_ts = truth.event_timestamp
-        if truth_ts is not None and truth_ts not in df.columns:
-            truth_ts = f"{truth_ts}{TRUTH_SUFFIX}"
-        if (
-            self.prediction_before_truth
-            and predicted_at
-            and truth_ts
-            and truth_ts in df.columns
-        ):
-            df = df.filter(pl.col(predicted_at) <= pl.col(truth_ts))
-
-        if predicted_at:
-            group = keys + ([version_column] if version_column else [])
-            df = df.sort(predicted_at).group_by(group, maintain_order=True).last()
-
-        # Rows without any ground truth yet can not be evaluated
-        truth_columns = self._truth_columns(df)
-        if truth_columns:
-            df = df.filter(
-                pl.any_horizontal(
-                    [pl.col(column).is_not_null() for column in truth_columns]
-                )
-            )
-
-        if self.features:
-            df = await model_store._load_columns(
-                df,
-                self.features,
-                event_timestamp_column=truth_ts if truth_ts in df.columns else None,
-            )
-
-        first = [*keys, *([version_column] if version_column else [])]
-        return df.select([*first, *[c for c in df.columns if c not in first]])
+        evaluated = await self._evaluate()
+        return evaluated.joined.drop(PREDICTION_ROW)
 
     async def _predictions(self) -> pl.DataFrame:
+        "All stored predictions, with a row index."
+        from aligned.model_store import ModelFeatureStore
         from aligned.sources.in_mem_source import InMemorySource
 
         model_store = self.ground_truth.model_store
-        source = model_store.store.sources.get(self.meta.location)
+        location = self.meta.location
+        store = model_store.store
+
+        if self.predictions == "online":
+            if location not in store.online_sources:
+                raise ValueError(
+                    f"'{self.meta.contract.__name__}' has no online source to evaluate. "
+                    "Set `online=...` in the @model decorator."
+                )
+            store = store.online()
+
+        source = store.sources.get(location)
         if isinstance(source, InMemorySource) and source.data.is_empty():
             # Nothing has been written yet, so the source may not have a usable schema
             view = model_store.base.model.predictions_view
             features = [*view.entities, *view.full_schema]
             if view.event_timestamp:
                 features.append(view.event_timestamp.as_feature())
-            return pl.DataFrame(
+            predictions = pl.DataFrame(
                 schema={feature.name: feature.dtype.polars_type for feature in features}
             )
-        return await model_store.base.all_predictions().to_polars()
+        else:
+            base = ModelFeatureStore(model_store.base.model, store)
+            predictions = await base.all_predictions().to_polars()
+
+        if self.model_versions and self.version_column:
+            predictions = predictions.filter(
+                pl.col(self.version_column).is_in(self.model_versions)
+            )
+        return predictions.with_row_index(PREDICTION_ROW)
+
+    async def _ground_truths(
+        self, predictions: pl.DataFrame
+    ) -> tuple[pl.DataFrame, str | None]:
+        """
+        Ground truths keyed by the model's entity keys, where colliding columns are suffixed.
+        Returns the frame and the name of its event timestamp column.
+        """
+        keys = self.ground_truth.model_store.entity_names
+        truth = await self.ground_truth.ground_truths()
+        frame = truth.frame.rename(
+            {
+                column: f"{column}{TRUTH_SUFFIX}"
+                for column in truth.frame.columns
+                if column in predictions.columns and column not in keys
+            }
+        )
+        truth_columns = self._truth_columns(frame)
+        if truth_columns:
+            frame = frame.filter(
+                pl.any_horizontal(
+                    [pl.col(column).is_not_null() for column in truth_columns]
+                )
+            )
+
+        timestamp = truth.event_timestamp
+        if timestamp is not None and timestamp not in frame.columns:
+            timestamp = f"{timestamp}{TRUTH_SUFFIX}"
+        if timestamp is None or timestamp not in frame.columns:
+            return frame, None
+
+        predicted_at = self.predicted_at_column
+        if predicted_at and predicted_at in predictions.columns:
+            # Align the time zones and units, so the timestamps can be compared
+            dtype = predictions.schema[predicted_at]
+            column = pl.col(timestamp)
+            if getattr(frame.schema[timestamp], "time_zone", None) is None:
+                column = column.dt.replace_time_zone("UTC")
+            frame = frame.with_columns(column.cast(dtype))
+        return frame, timestamp
+
+    async def _evaluate(self) -> _Evaluated:
+        "Loads the predictions and ground truths, and joins them."
+        model_store = self.ground_truth.model_store
+        predictions = await self._predictions()
+        truth, truth_ts = await self._ground_truths(predictions)
+
+        keys = model_store.entity_names
+        version = self.version_column
+        predicted_at = self.predicted_at_column
+        by = [*keys, *([version] if version and version in predictions.columns else [])]
+
+        use_time = (
+            self.prediction_before_truth
+            and predicted_at is not None
+            and predicted_at in predictions.columns
+            and truth_ts is not None
+        )
+
+        if use_time:
+            assert predicted_at is not None and truth_ts is not None
+            # One row per ground truth and model version, matched with the latest
+            # prediction made at or before the ground truth's event timestamp
+            pairs = predictions.select(by).unique()
+            joined = (
+                truth.join(pairs, on=keys, how="inner")
+                .sort(truth_ts)
+                .join_asof(
+                    predictions.sort(predicted_at),
+                    left_on=truth_ts,
+                    right_on=predicted_at,
+                    by=by,
+                    strategy="backward",
+                )
+                .filter(pl.col(PREDICTION_ROW).is_not_null())
+            )
+        else:
+            truth = truth.with_row_index(TRUTH_ROW)
+            joined = truth.join(predictions, on=keys, how="inner")
+            if predicted_at and predicted_at in joined.columns:
+                group = [TRUTH_ROW, *([version] if version in joined.columns else [])]
+                joined = (
+                    joined.sort(predicted_at)
+                    .group_by(group, maintain_order=True)
+                    .last()
+                )
+            joined = joined.drop(TRUTH_ROW)
+
+        if self.features:
+            joined = await model_store._load_columns(
+                joined,
+                self.features,
+                event_timestamp_column=truth_ts if truth_ts in joined.columns else None,
+            )
+
+        prediction_columns = [
+            column for column in predictions.columns if column in joined.columns
+        ]
+        first = [*by, *[c for c in prediction_columns if c not in by]]
+        joined = joined.select([*first, *[c for c in joined.columns if c not in first]])
+        return _Evaluated(predictions, truth, truth_ts, joined)
+
+    async def coverage(
+        self, by: Any | Sequence[Any] | None | EllipsisType = ...
+    ) -> pl.DataFrame:
+        """
+        How many predictions have received a ground truth.
+
+        A prediction counts as labeled when its entity has a ground truth at or after the
+        prediction time, or at any time when `prediction_before_truth=False`.
+        With `between(start, end)` only predictions made in the window are counted.
+
+        Recent predictions are expected to have a lower coverage when labels are delayed.
+
+        ```
+        ┌───────────────┬───────────────┬───────────┬────────────────┐
+        │ model_version ┆ n_predictions ┆ n_labeled ┆ label_coverage │
+        ```
+
+        Args:
+            by: Prediction columns to group by. Defaults to the model version column.
+        """
+        predictions = await self._predictions()
+        truth, truth_ts = await self._ground_truths(predictions)
+        group_columns = self._coverage_columns(by, predictions)
+        if group_columns is None:
+            raise ValueError(
+                f"Coverage can only be grouped by prediction columns: {predictions.columns}"
+            )
+        return self._coverage(predictions, truth, truth_ts, group_columns)
+
+    def _coverage_columns(self, by: Any, predictions: pl.DataFrame) -> list[str] | None:
+        "The group columns for coverage, or None when they are not all prediction columns."
+        if by is ...:
+            return (
+                [self.version_column]
+                if self.version_column in predictions.columns
+                else []
+            )
+        if by is None:
+            return []
+        keys = [by] if isinstance(by, (str, pl.Expr, ColumnRef)) else list(by)
+        columns = [key for key in keys if isinstance(key, str)]
+        if len(columns) == len(keys) and all(c in predictions.columns for c in columns):
+            return columns
+        return None
+
+    def _coverage(
+        self,
+        predictions: pl.DataFrame,
+        truth: pl.DataFrame,
+        truth_ts: str | None,
+        group_columns: list[str],
+    ) -> pl.DataFrame:
+        keys = self.ground_truth.model_store.entity_names
+        predicted_at = self.predicted_at_column
+
+        gt = self.ground_truth
+        if predicted_at and predicted_at in predictions.columns:
+            if gt.start:
+                predictions = predictions.filter(pl.col(predicted_at) >= gt.start)
+            if gt.end:
+                predictions = predictions.filter(pl.col(predicted_at) <= gt.end)
+
+        truth_keys = truth.select([*keys, *([truth_ts] if truth_ts else [])])
+        if (
+            self.prediction_before_truth
+            and predicted_at
+            and predicted_at in predictions.columns
+            and truth_ts
+        ):
+            labeled = (
+                predictions.sort(predicted_at)
+                .join_asof(
+                    truth_keys.rename({truth_ts: LABELED_AT}).sort(LABELED_AT),
+                    left_on=predicted_at,
+                    right_on=LABELED_AT,
+                    by=keys,
+                    strategy="forward",
+                )
+                .with_columns(pl.col(LABELED_AT).is_not_null().alias(IS_LABELED))
+            )
+        else:
+            labeled = predictions.join(
+                truth_keys.select(keys)
+                .unique()
+                .with_columns(pl.lit(True).alias(IS_LABELED)),
+                on=keys,
+                how="left",
+            ).with_columns(pl.col(IS_LABELED).fill_null(False))
+
+        aggregations = [
+            pl.len().alias("n_predictions"),
+            pl.col(IS_LABELED).sum().alias("n_labeled"),
+            pl.col(IS_LABELED).mean().alias("label_coverage"),
+        ]
+        if not group_columns:
+            return labeled.select(aggregations)
+        return labeled.group_by(group_columns).agg(aggregations).sort(group_columns)
 
     def _truth_column(self, df: pl.DataFrame, ground_truth: ColumnRef[Any]) -> str:
         "The name of a ground truth column in the evaluation frame."
@@ -1224,10 +1463,6 @@ class Evaluation(Generic[T]):
     def _truth_columns(self, df: pl.DataFrame) -> list[str]:
         columns = [self._truth_column(df, ref) for _, ref in target_fields(self.meta)]
         return [column for column in dict.fromkeys(columns) if column in df.columns]
-
-    @property
-    def version_column(self) -> str | None:
-        return next((spec.name for spec in self.meta.fields_with(m.ModelVersion)), None)
 
     def _target_data(self, df: pl.DataFrame) -> list[TargetData]:
         "The scored rows for every target in the frame."
@@ -1318,6 +1553,9 @@ class Evaluation(Generic[T]):
         - Classification: accuracy, precision, recall, f1
         - Probabilities: brier, log_loss, auc
 
+        When grouping by prediction columns only, e.g. the model version, are the label coverage
+        columns `n_predictions`, `n_labeled` and `label_coverage` included. See `coverage()`.
+
         ```python
         await evaluation.metrics()                                   # per model version
         await evaluation.metrics(by=None)                            # everything
@@ -1343,7 +1581,8 @@ class Evaluation(Generic[T]):
 
         refs = [key for key in keys if isinstance(key, ColumnRef)]
         evaluation = self.with_features(*refs) if refs else self
-        df = await evaluation.to_polars()
+        evaluated = await evaluation._evaluate()
+        df = evaluated.joined.drop(PREDICTION_ROW)
 
         group_columns: list[str] = []
         for key in keys:
@@ -1377,17 +1616,50 @@ class Evaluation(Generic[T]):
             return row
 
         if not group_columns:
-            return pl.DataFrame([compute(df)])
+            result = pl.DataFrame([compute(df)])
+        else:
+            rows = [
+                {**dict(zip(group_columns, key)), **compute(group)}
+                for key, group in df.partition_by(
+                    group_columns, as_dict=True, maintain_order=True
+                ).items()
+            ]
+            result = pl.DataFrame(rows) if rows else pl.DataFrame()
 
-        rows = [
-            {**dict(zip(group_columns, key)), **compute(group)}
-            for key, group in df.partition_by(
-                group_columns, as_dict=True, maintain_order=True
-            ).items()
-        ]
-        if not rows:
-            return pl.DataFrame()
-        return pl.DataFrame(rows).sort(group_columns, nulls_last=True)
+        # Label coverage can only be computed when grouping by prediction columns,
+        # as predictions without a ground truth have no ground truth columns
+        coverage_columns = self._coverage_columns(by, evaluated.predictions)
+        if coverage_columns is not None and coverage_columns == group_columns:
+            coverage = self._coverage(
+                evaluated.predictions,
+                evaluated.truth,
+                evaluated.truth_ts,
+                coverage_columns,
+            )
+            if not coverage_columns:
+                result = pl.concat([coverage, result], how="horizontal")
+            elif result.is_empty():
+                result = coverage.with_columns(pl.lit(0).alias("n"))
+            else:
+                # A full join keeps model versions that have no ground truths yet
+                result = coverage.join(
+                    result, on=coverage_columns, how="full", coalesce=True
+                ).with_columns(pl.col("n").fill_null(0))
+
+            first = [
+                *coverage_columns,
+                "n_predictions",
+                "n_labeled",
+                "label_coverage",
+                "n",
+            ]
+            result = result.select(
+                [*first, *[c for c in result.columns if c not in first]]
+            )
+
+        if group_columns and not result.is_empty():
+            return result.sort(group_columns, nulls_last=True)
+        return result
 
 
 # ---------------------------------------------------------------------------
