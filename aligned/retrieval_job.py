@@ -936,14 +936,9 @@ class RetrievalJob(ABC):
             train_splitter = splitter_factory(train_config)  # type: ignore
         else:
             strategies_on = [
-                next(
-                    iter(
-                        feat.name
-                        for feat in result.features.union(result.entities)
-                        if feat.name == target_column
-                        and feat.dtype.is_categorical_representable
-                    )
-                )
+                feat.name
+                for feat in result.features.union(result.entities)
+                if feat.name == target_column and feat.dtype.is_categorical_representable
             ]
 
             def train_splitter(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
@@ -1002,14 +997,9 @@ class RetrievalJob(ABC):
             validate_splitter = splitter_factory(test_config)  # type: ignore
         else:
             strategies_on = [
-                next(
-                    iter(
-                        feat.name
-                        for feat in result.features.union(result.entities)
-                        if feat.name == target_column
-                        and feat.dtype.is_categorical_representable
-                    )
-                )
+                feat.name
+                for feat in result.features.union(result.entities)
+                if feat.name == target_column and feat.dtype.is_categorical_representable
             ]
 
             def train_splitter(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:

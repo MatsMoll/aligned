@@ -1,0 +1,1415 @@
+"""
+Typed store APIs for contracts declared with `aligned.contracts`.
+
+```python
+store = ContractStore.with_contracts(Trip, EtaPrediction)
+
+trips: list[Trip] = await store.table(Trip).all().to_models()
+pred: EtaPrediction = await store.model(EtaPrediction).predict_one({"trip_id": 1, "distance_km": 4.2})
+```
+"""
+
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from types import EllipsisType
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Generic,
+    Iterable,
+    Literal,
+    Mapping,
+    Sequence,
+    TypeVar,
+    Union,
+    overload,
+)
+
+import polars as pl
+
+from aligned.contracts import markers as m
+from aligned.contracts.col import ColumnRef, as_column_ref
+from aligned.contracts.compile import input_references
+from aligned.contracts.decorators import ContractMeta, aligned_meta, require_meta
+from aligned.contracts.metrics import (
+    Metric,
+    MetricFunction,
+    TargetData,
+    as_metrics,
+)
+from aligned.schemas.feature import FeatureLocation
+
+if TYPE_CHECKING:
+    from aligned.exposed_model.interface import ExposedModel
+    from aligned.feature_store import ContractStore, FeatureViewStore
+    from aligned.model_store import ModelFeatureStore
+    from aligned.retrieval_job import RetrievalJob, SupervisedJob
+
+T = TypeVar("T")
+
+# A column name, a column in another contract, or an aliased polars expression.
+# Signatures accept `Any`, as `col(Contract).column` is typed as the column's value type.
+GroupKey = Union[str, ColumnRef[Any], pl.Expr]
+
+Rows = pl.DataFrame | dict[str, list[Any]] | Sequence[dict[str, Any]] | Sequence[Any]
+
+
+def _to_polars(values: Any) -> pl.DataFrame:
+    from pydantic import BaseModel
+
+    if isinstance(values, pl.DataFrame):
+        return values
+    if isinstance(values, pl.LazyFrame):
+        return values.collect()
+    if isinstance(values, BaseModel):
+        return pl.DataFrame([values.model_dump()])
+    if isinstance(values, dict):
+        if values and all(isinstance(value, list) for value in values.values()):
+            return pl.DataFrame(values)
+        return pl.DataFrame([values])
+    if isinstance(values, Iterable):
+        rows = [
+            row.model_dump() if isinstance(row, BaseModel) else dict(row)
+            for row in values
+        ]
+        return pl.DataFrame(rows)
+
+    try:
+        import pandas as pd
+
+        if isinstance(values, pd.DataFrame):
+            return pl.from_pandas(values)
+    except ImportError:
+        pass
+    raise TypeError(f"Unable to convert {type(values)} to a polars DataFrame")
+
+
+def _models_from(contract: type[T], df: pl.DataFrame) -> list[T]:
+    fields = set(contract.model_fields.keys())  # type: ignore
+    columns = [column for column in df.columns if column in fields]
+    return [contract.model_validate(row) for row in df.select(columns).to_dicts()]  # type: ignore
+
+
+# ---------------------------------------------------------------------------
+# Tables
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TypedJob(Generic[T]):
+    """
+    A retrieval job that knows which contract the rows follow.
+
+    Every method on `RetrievalJob` is also available.
+    """
+
+    contract: type[T]
+    job: RetrievalJob
+
+    async def to_polars(self) -> pl.DataFrame:
+        return await self.job.to_polars()
+
+    async def to_lazy_polars(self) -> pl.LazyFrame:
+        return await self.job.to_lazy_polars()
+
+    async def to_pandas(self) -> Any:
+        return await self.job.to_pandas()
+
+    async def to_models(self) -> list[T]:
+        "Loads the rows as instances of the contract class."
+        return _models_from(self.contract, await self.job.to_polars())
+
+    async def to_dicts(self) -> list[dict[str, Any]]:
+        return (await self.job.to_polars()).to_dicts()
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") or name in ("contract", "job"):
+            raise AttributeError(name)
+        return getattr(self.job, name)
+
+
+@dataclass
+class TableStore(Generic[T]):
+    contract: type[T]
+    view_store: FeatureViewStore
+
+    @property
+    def meta(self) -> ContractMeta:
+        return require_meta(self.contract)
+
+    def all(self, limit: int | None = None) -> TypedJob[T]:
+        return TypedJob(self.contract, self.view_store.all(limit))
+
+    def filter(self, filter: pl.Expr | str) -> TypedJob[T]:
+        return TypedJob(self.contract, self.view_store.filter(filter))
+
+    def between(self, start: datetime, end: datetime) -> TypedJob[T]:
+        return TypedJob(self.contract, self.view_store.between_dates(start, end))
+
+    def features_for(self, entities: Rows) -> TypedJob[T]:
+        return TypedJob(
+            self.contract, self.view_store.features_for(_to_polars(entities))
+        )
+
+    async def insert(self, rows: Rows | T) -> None:
+        await self.view_store.store.insert_into(self.meta.location, _to_polars(rows))
+
+    async def upsert(self, rows: Rows | T) -> None:
+        await self.view_store.store.upsert_into(self.meta.location, _to_polars(rows))
+
+    async def upsert_online(self, rows: Rows | T) -> None:
+        store = self.view_store.store
+        if self.meta.location not in store.online_sources:
+            raise ValueError(f"'{self.contract.__name__}' has no online source.")
+        await store.online().upsert_into(self.meta.location, _to_polars(rows))
+
+
+# ---------------------------------------------------------------------------
+# Joins between a model and its tables
+# ---------------------------------------------------------------------------
+
+
+def key_mapping(model_meta: ContractMeta) -> dict[FeatureLocation, dict[str, str]]:
+    """
+    How the entity keys of other contracts map to the entity keys of a model.
+
+    Returns a dict of `location -> {other_key: model_key}`, based on `References` markers.
+    """
+    mapping: dict[FeatureLocation, dict[str, str]] = {}
+    for spec in model_meta.entity_fields:
+        reference = spec.marker(m.References)
+        if reference is None:
+            continue
+        ref = as_column_ref(reference.column)
+        mapping.setdefault(ref.location, {})[ref.column] = spec.name
+    return mapping
+
+
+def model_keys_for(model_meta: ContractMeta, other: ContractMeta) -> dict[str, str]:
+    """
+    The `{other_key: model_key}` mapping needed to join `other` onto the model's entity keys.
+    """
+    model_keys = {spec.name for spec in model_meta.entity_fields}
+    references = key_mapping(model_meta).get(other.location, {})
+
+    result: dict[str, str] = {}
+    for spec in other.entity_fields:
+        if spec.name in references:
+            result[spec.name] = references[spec.name]
+        elif spec.name in model_keys:
+            result[spec.name] = spec.name
+        else:
+            raise ValueError(
+                f"Unable to join '{other.contract.__name__}' onto '{model_meta.contract.__name__}'. "
+                f"The key '{spec.name}' is not an entity key in the model. "
+                f"Add `References(col({other.contract.__name__}).{spec.name})` to one of the model's entity keys."
+            )
+    return result
+
+
+def target_fields(meta: ContractMeta) -> list[tuple[Any, ColumnRef[Any]]]:
+    "(field spec, ground truth reference) for every prediction target in a model."
+    targets = []
+    for spec in meta.fields:
+        marker = spec.marker(m.Regression) or spec.marker(m.Classification)
+        if marker is not None:
+            targets.append((spec, as_column_ref(marker.target)))
+    return targets
+
+
+# ---------------------------------------------------------------------------
+# Predictions
+# ---------------------------------------------------------------------------
+
+
+class PredictionResult(Generic[T]):
+    """
+    The output of running a model. Computed once and cached.
+
+    ```python
+    df = await store.model(Eta).predict(entities).to_polars()
+    await store.model(Eta).predict(entities).upsert_online()
+    ```
+    """
+
+    def __init__(
+        self,
+        model_store: ContractModelStore[T],
+        compute: Callable[[], Awaitable[pl.DataFrame]],
+    ):
+        self._model_store = model_store
+        self._compute = compute
+        self._result: pl.DataFrame | None = None
+
+    async def to_polars(self) -> pl.DataFrame:
+        if self._result is None:
+            self._result = await self._compute()
+        return self._result
+
+    async def to_pandas(self) -> Any:
+        return (await self.to_polars()).to_pandas()
+
+    async def to_models(self) -> list[T]:
+        return _models_from(self._model_store.contract, await self.to_polars())
+
+    async def to_dicts(self) -> list[dict[str, Any]]:
+        return (await self.to_polars()).to_dicts()
+
+    def _output_store(self) -> ContractStore:
+        return self._model_store.base.store
+
+    async def store(self) -> pl.DataFrame:
+        "Inserts the predictions into the model's output source."
+        df = await self.to_polars()
+        await self._model_store._write(df, mode="insert")
+        return df
+
+    async def upsert(self) -> pl.DataFrame:
+        "Upserts the predictions into the model's output source."
+        df = await self.to_polars()
+        await self._model_store._write(df, mode="upsert")
+        return df
+
+    async def upsert_online(self) -> pl.DataFrame:
+        "Upserts the predictions into the model's online source."
+        df = await self.to_polars()
+        await self._model_store._write(df, mode="online")
+        return df
+
+
+Predictor = Callable[[pl.DataFrame], Any]
+
+
+@dataclass
+class ContractModelStore(Generic[T]):
+    """
+    A typed store for a model contract declared with `aligned.contracts.model`.
+
+    The existing `ModelFeatureStore` is available as `.base`, and any method not defined here
+    is forwarded to it.
+    """
+
+    contract: type[T]
+    base: ModelFeatureStore
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") or name in ("contract", "base"):
+            raise AttributeError(name)
+        return getattr(self.base, name)
+
+    @property
+    def meta(self) -> ContractMeta:
+        return require_meta(self.contract)
+
+    @property
+    def store(self) -> ContractStore:
+        return self.base.store
+
+    @property
+    def entity_names(self) -> list[str]:
+        return [spec.name for spec in self.meta.entity_fields]
+
+    def input_refs(self, inputs: str | None = None) -> list[ColumnRef[Any]]:
+        versions = input_references(self.meta)
+        version = inputs or self.meta.default_inputs or next(iter(versions))
+        if version not in versions:
+            raise ValueError(
+                f"Unknown input version '{version}'. Expected one of {list(versions)}"
+            )
+        return versions[version]
+
+    def input_names(self, inputs: str | None = None) -> list[str]:
+        names: list[str] = []
+        for ref in self.input_refs(inputs):
+            if ref.column not in names:
+                names.append(ref.column)
+        return names
+
+    # -- Loading input features ----------------------------------------------
+
+    def _with_table_keys(
+        self, df: pl.DataFrame, refs: list[ColumnRef[Any]]
+    ) -> tuple[pl.DataFrame, list[str]]:
+        "Adds the entity keys of the input tables, based on the model keys. Returns the added columns."
+        added: list[str] = []
+        sources: dict[str, str] = {}
+        for contract in {ref.contract for ref in refs}:
+            other = require_meta(contract)
+            for other_key, model_key in model_keys_for(self.meta, other).items():
+                if other_key == model_key or other_key in df.columns:
+                    continue
+                if sources.get(other_key, model_key) != model_key:
+                    raise ValueError(
+                        f"The key '{other_key}' is used by multiple input tables with different meanings "
+                        f"('{sources[other_key]}' and '{model_key}'). Rename one of the keys."
+                    )
+                if model_key not in df.columns:
+                    raise ValueError(
+                        f"Missing the entity key '{model_key}' needed to load '{contract.__name__}'."
+                    )
+                sources[other_key] = model_key
+                df = df.with_columns(pl.col(model_key).alias(other_key))
+                added.append(other_key)
+        return df, added
+
+    async def _load_inputs(
+        self,
+        entities: pl.DataFrame,
+        inputs: str | None,
+        event_timestamp_column: str | None = None,
+        store: ContractStore | None = None,
+    ) -> pl.DataFrame:
+        return await self._load_columns(
+            entities, self.input_refs(inputs), event_timestamp_column, store
+        )
+
+    async def _load_columns(
+        self,
+        entities: pl.DataFrame,
+        refs: Sequence[ColumnRef[Any]],
+        event_timestamp_column: str | None = None,
+        store: ContractStore | None = None,
+    ) -> pl.DataFrame:
+        "Joins columns from other contracts onto rows keyed by the model's entity keys."
+        missing = [
+            ref
+            for ref in refs
+            if ref.column not in entities.columns and ref.contract is not self.contract
+        ]
+        if not missing:
+            return entities
+
+        used_store = store or self.store
+        df, added = self._with_table_keys(entities, missing)
+        loaded = await used_store.features_for(
+            df,
+            [ref.feature_reference() for ref in missing],
+            event_timestamp_column=event_timestamp_column,
+        ).to_polars()
+        return loaded.drop([column for column in added if column in loaded.columns])
+
+    def input_features(
+        self,
+        entities: Rows,
+        inputs: str | None = None,
+        event_timestamp_column: str | None = None,
+    ) -> TypedJob[dict]:
+        """
+        Loads the input features for a set of entities, keyed by the model's entity keys.
+        """
+        from aligned.retrieval_job import RetrievalJob
+
+        async def load() -> pl.LazyFrame:
+            df = await self._load_inputs(
+                _to_polars(entities), inputs, event_timestamp_column
+            )
+            return df.lazy()
+
+        job = RetrievalJob.from_lazy_function(
+            load, self.base.model.predictions_view.request(self.meta.name)
+        )
+        return TypedJob(dict, job)
+
+    # -- Running a model -------------------------------------------------------
+
+    def _resolve_predictor(
+        self, using: ExposedModel | Predictor | None
+    ) -> ExposedModel | Predictor:
+        predictor = using or self.meta.default_model
+        if predictor is None:
+            raise ValueError(
+                f"'{self.contract.__name__}' has no default model. "
+                "Pass `using=...`, or set `default_model=...` in the @model decorator."
+            )
+        return predictor
+
+    async def _resolve_version(
+        self, predictor: ExposedModel | Predictor, using: Any, version: str | None
+    ) -> str:
+        from aligned.exposed_model.interface import VersionedModel
+
+        if version is not None:
+            return version
+        if using is None and self.meta.default_version is not None:
+            return self.meta.default_version
+        if isinstance(predictor, VersionedModel):
+            try:
+                return await predictor.model_version()
+            except NotImplementedError:
+                pass
+        return getattr(predictor, "__name__", type(predictor).__name__)
+
+    def _prediction_column(self) -> str:
+        "The single column to write unnamed predictions (Series, arrays, lists) to."
+        targets = [spec.name for spec, _ in target_fields(self.meta)]
+        if len(targets) == 1:
+            return targets[0]
+
+        excluded = {spec.name for spec in self.meta.entity_fields}
+        for marker in (
+            m.ModelVersion,
+            m.PredictedAt,
+            m.CreatedBy,
+            m.VerifiedBy,
+            m.VerifiedAt,
+            m.RecItem,
+        ):
+            excluded.update(spec.name for spec in self.meta.fields_with(marker))
+        candidates = [
+            spec.name for spec in self.meta.fields if spec.name not in excluded
+        ]
+        if len(candidates) == 1:
+            return candidates[0]
+        raise ValueError(
+            f"The model returned a single column of predictions, but '{self.contract.__name__}' "
+            f"has multiple output fields {candidates}. Return a DataFrame, or use `rename`."
+        )
+
+    def _normalize_output(
+        self,
+        output: Any,
+        inputs: pl.DataFrame,
+        rename: dict[str, str] | None,
+        version: str,
+    ) -> pl.DataFrame:
+        import numpy as np
+
+        if isinstance(output, pl.LazyFrame):
+            output = output.collect()
+
+        if isinstance(output, pl.DataFrame):
+            df = output.rename(
+                {k: v for k, v in (rename or {}).items() if k in output.columns}
+            )
+        else:
+            if isinstance(output, pl.Series):
+                values = output
+            elif isinstance(output, (np.ndarray, list, tuple)):
+                values = pl.Series(
+                    np.asarray(output).reshape(-1)
+                    if isinstance(output, np.ndarray)
+                    else list(output)
+                )
+            else:
+                try:
+                    import pandas as pd
+
+                    if isinstance(output, (pd.Series, pd.DataFrame)):
+                        return self._normalize_output(
+                            pl.from_pandas(output), inputs, rename, version
+                        )
+                except ImportError:
+                    pass
+                raise TypeError(f"Unsupported prediction output {type(output)}")
+
+            column = (rename or {}).get(
+                values.name or "", None
+            ) or self._prediction_column()
+            df = pl.DataFrame({column: values})
+
+        if df.height != inputs.height:
+            raise ValueError(
+                f"The model returned {df.height} rows, but got {inputs.height} input rows."
+            )
+
+        missing_keys = [
+            key
+            for key in self.entity_names
+            if key not in df.columns and key in inputs.columns
+        ]
+        if missing_keys:
+            df = pl.concat([inputs.select(missing_keys), df], how="horizontal_extend")
+
+        for spec in self.meta.fields_with(m.ModelVersion):
+            if spec.name not in df.columns:
+                df = df.with_columns(pl.lit(version).alias(spec.name))
+
+        now = datetime.now(timezone.utc)
+        for spec in self.meta.fields_with(m.PredictedAt):
+            if spec.name not in df.columns:
+                df = df.with_columns(pl.lit(now).alias(spec.name))
+
+        return self._conform(df)
+
+    def _conform(self, df: pl.DataFrame) -> pl.DataFrame:
+        "Selects and casts the columns in the output contract."
+        view = self.base.model.predictions_view
+        dtypes = {feature.name: feature.dtype for feature in view.full_schema}
+        dtypes.update({feature.name: feature.dtype for feature in view.entities})
+
+        columns = []
+        for spec in self.meta.fields:
+            if spec.name not in df.columns:
+                if spec.is_optional or spec.has_default:
+                    columns.append(pl.lit(spec.default).alias(spec.name))
+                    continue
+                raise ValueError(
+                    f"The prediction is missing the column '{spec.name}' in '{self.contract.__name__}'."
+                )
+            expr = pl.col(spec.name)
+            dtype = dtypes.get(spec.name)
+            if dtype is not None:
+                try:
+                    expr = expr.cast(dtype.polars_type)
+                except Exception:  # noqa: BLE001
+                    pass
+            columns.append(expr)
+        return df.select(columns)
+
+    async def _run(
+        self,
+        inputs_df: pl.DataFrame,
+        predictor: ExposedModel | Predictor,
+        inputs: str | None,
+    ) -> Any:
+        from aligned.exposed_model.interface import ExposedModel
+        from aligned.retrieval_job import RetrievalJob
+
+        if isinstance(predictor, ExposedModel):
+            base = self.base.using_version(inputs) if inputs else self.base
+            df, added = self._with_table_keys(inputs_df, self.input_refs(inputs))
+            job = RetrievalJob.from_convertable(df, base.request().needed_requests)
+            output = await predictor.run_polars(job, base)
+            return output.drop([column for column in added if column in output.columns])
+
+        features = inputs_df.select(self.input_names(inputs))
+        result = predictor(features)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    def predict(
+        self,
+        entities: Rows,
+        using: ExposedModel | Predictor | None = None,
+        version: str | None = None,
+        inputs: str | None = None,
+        rename: dict[str, str] | None = None,
+    ) -> PredictionResult[T]:
+        """
+        Loads the input features, runs a model, and returns the predictions in the output contract.
+
+        Model versions and prediction timestamps are added automatically.
+
+        ```python
+        def my_model(features: pl.DataFrame) -> np.ndarray:
+            return booster.predict(features.to_numpy())
+
+        preds = await store.model(EtaPrediction).predict(
+            {"trip_id": [1, 2]}, using=my_model, version="xgb-2026-12"
+        ).to_polars()
+        ```
+
+        Args:
+            entities: The entities to predict for. Input features that are included are not loaded.
+            using: The model to run. A function that takes a polars DataFrame with the input
+                features, and returns a DataFrame, Series, numpy array, or list. Defaults to `default_model`.
+            version: The model version to write. Defaults to `default_version`, or the model's own version.
+            inputs: The input version to use. Defaults to `default_inputs`.
+            rename: Renames output columns of the model, e.g. `{"pred": "duration_s"}`.
+        """
+        predictor = self._resolve_predictor(using)
+
+        async def compute() -> pl.DataFrame:
+            used_version = await self._resolve_version(predictor, using, version)
+            inputs_df = await self._load_inputs(_to_polars(entities), inputs)
+            output = await self._run(inputs_df, predictor, inputs)
+            return self._normalize_output(output, inputs_df, rename, used_version)
+
+        return PredictionResult(self, compute)
+
+    # -- Object in, object out ---------------------------------------------------
+
+    def _merge_rows(self, rows: Sequence[Any]) -> dict[str, Any]:
+        "Merges dicts and contract instances into one row, keyed by the model's names."
+        from pydantic import BaseModel
+
+        merged: dict[str, Any] = {}
+        for row in rows:
+            if isinstance(row, BaseModel):
+                values = row.model_dump()
+                other = aligned_meta(type(row))
+                if other is not None and other.contract is not self.contract:
+                    for other_key, model_key in model_keys_for(
+                        self.meta, other
+                    ).items():
+                        if other_key in values:
+                            values[model_key] = values[other_key]
+                merged.update(values)
+            elif isinstance(row, dict):
+                merged.update(row)
+            else:
+                raise TypeError(f"Expected a dict or a pydantic model, got {type(row)}")
+        return merged
+
+    async def _predict_rows(
+        self,
+        rows: list[dict[str, Any]],
+        using: ExposedModel | Predictor | None,
+        version: str | None,
+        inputs: str | None,
+        rename: dict[str, str] | None,
+        store_online: bool,
+    ) -> pl.DataFrame:
+        names = self.input_names(inputs)
+        entities = pl.DataFrame(rows)
+
+        missing = [name for name in names if name not in entities.columns]
+        if missing:
+            missing_keys = [
+                key for key in self.entity_names if key not in entities.columns
+            ]
+            if missing_keys:
+                raise ValueError(
+                    f"Missing the input features {missing} for '{self.contract.__name__}'. "
+                    f"Either pass them, or pass the entity keys {missing_keys} to load them from the online store."
+                )
+            entities = await self._load_inputs(
+                entities, inputs, store=self.store.online()
+            )
+
+        result = self.predict(
+            entities, using=using, version=version, inputs=inputs, rename=rename
+        )
+        if store_online:
+            return await result.upsert_online()
+        return await result.to_polars()
+
+    @overload
+    async def predict_one(
+        self,
+        *rows: Any,
+        as_dict: Literal[False] = False,
+        using: ExposedModel | Predictor | None = None,
+        version: str | None = None,
+        inputs: str | None = None,
+        rename: dict[str, str] | None = None,
+        store_online: bool = False,
+    ) -> T: ...
+
+    @overload
+    async def predict_one(
+        self,
+        *rows: Any,
+        as_dict: Literal[True],
+        using: ExposedModel | Predictor | None = None,
+        version: str | None = None,
+        inputs: str | None = None,
+        rename: dict[str, str] | None = None,
+        store_online: bool = False,
+    ) -> dict[str, Any]: ...
+
+    async def predict_one(
+        self,
+        *rows: Any,
+        as_dict: bool = False,
+        using: ExposedModel | Predictor | None = None,
+        version: str | None = None,
+        inputs: str | None = None,
+        rename: dict[str, str] | None = None,
+        store_online: bool = False,
+    ) -> T | dict[str, Any]:
+        """
+        Predicts one row, and returns an instance of the output contract.
+
+        The input can be dicts, or instances of the input tables. Entity keys of the input tables
+        are mapped to the model's keys. Missing input features are loaded from the online store.
+
+        ```python
+        pred = await store.model(EtaPrediction).predict_one(Trip(id=1, distance_km=4.2, ...))
+        pred = await store.model(EtaPrediction).predict_one({"trip_id": 1})
+        ```
+        """
+        df = await self._predict_rows(
+            [self._merge_rows(rows)], using, version, inputs, rename, store_online
+        )
+        if as_dict:
+            return df.to_dicts()[0]
+        return _models_from(self.contract, df)[0]
+
+    @overload
+    async def predict_many(
+        self,
+        rows: Sequence[Any],
+        *,
+        as_dict: Literal[False] = False,
+        using: ExposedModel | Predictor | None = None,
+        version: str | None = None,
+        inputs: str | None = None,
+        rename: dict[str, str] | None = None,
+        store_online: bool = False,
+    ) -> list[T]: ...
+
+    @overload
+    async def predict_many(
+        self,
+        rows: Sequence[Any],
+        *,
+        as_dict: Literal[True],
+        using: ExposedModel | Predictor | None = None,
+        version: str | None = None,
+        inputs: str | None = None,
+        rename: dict[str, str] | None = None,
+        store_online: bool = False,
+    ) -> list[dict[str, Any]]: ...
+
+    async def predict_many(
+        self,
+        rows: Sequence[Any],
+        *,
+        as_dict: bool = False,
+        using: ExposedModel | Predictor | None = None,
+        version: str | None = None,
+        inputs: str | None = None,
+        rename: dict[str, str] | None = None,
+        store_online: bool = False,
+    ) -> list[T] | list[dict[str, Any]]:
+        "Predicts multiple rows. Each row can be a dict, a contract instance, or a tuple of them."
+        merged = [
+            self._merge_rows(row if isinstance(row, tuple) else (row,)) for row in rows
+        ]
+        df = await self._predict_rows(
+            merged, using, version, inputs, rename, store_online
+        )
+        if as_dict:
+            return df.to_dicts()
+        return _models_from(self.contract, df)
+
+    # -- Writing ------------------------------------------------------------------
+
+    async def _write(
+        self, df: pl.DataFrame, mode: Literal["insert", "upsert", "online"]
+    ) -> None:
+        location = self.meta.location
+        store = self.store
+        if mode == "online":
+            if location not in store.online_sources:
+                raise ValueError(
+                    f"'{self.contract.__name__}' has no online source. Set `online=...` in the @model decorator."
+                )
+            await store.online().upsert_into(location, df)
+            return
+
+        if location not in store.sources:
+            raise ValueError(
+                f"'{self.contract.__name__}' has no output source. Set `output_source=...` in the @model decorator."
+            )
+        if mode == "insert":
+            await store.insert_into(location, df)
+        else:
+            await store.upsert_into(location, df)
+
+    # -- Training and evaluation ---------------------------------------------------
+
+    def training_data(
+        self,
+        inputs: str | None = None,
+        entities: Rows | None = None,
+    ) -> TrainingData[T]:
+        """
+        Loads input features and ground truths.
+
+        By default are all rows in the ground truth table used, and the input features are
+        joined point-in-time based on the ground truth's event timestamp.
+
+        ```python
+        data = await store.model(EtaPrediction).training_data().verified("human").to_polars()
+        datasets = store.model(EtaPrediction).training_data().train_test(train_size=0.8)
+        ```
+        """
+        return TrainingData(self, inputs=inputs, entities=entities)
+
+    def evaluation(self, prediction_before_truth: bool = True) -> Evaluation[T]:
+        """
+        Joins the stored predictions with the ground truths.
+
+        ```python
+        metrics = await store.model(EtaPrediction).evaluation().metrics()
+        ```
+
+        Args:
+            prediction_before_truth: Only evaluate predictions made before the ground truth's
+                event timestamp. Disable it to evaluate backfilled predictions.
+        """
+        return Evaluation(
+            TrainingData(self), prediction_before_truth=prediction_before_truth
+        )
+
+
+# ---------------------------------------------------------------------------
+# Ground truth
+# ---------------------------------------------------------------------------
+
+
+def _provenance_filter(
+    meta: ContractMeta, marker: type, kind: str | None, name: str | None, required: bool
+) -> pl.Expr | None:
+    fields = meta.fields_with(marker)
+    if not fields:
+        raise ValueError(
+            f"'{meta.contract.__name__}' has no field marked with {marker.__name__}()"
+        )
+    column = pl.col(fields[0].name)
+    expr: pl.Expr = column.is_not_null() if required else pl.lit(True)
+    if kind is not None:
+        expr = expr & column.str.starts_with(f"{kind}:")
+    if name is not None:
+        expr = expr & column.str.ends_with(f":{name}")
+    return expr
+
+
+@dataclass
+class GroundTruthSpine:
+    frame: pl.DataFrame
+    targets: dict[str, str]
+    "{model output field: ground truth column in the frame}"
+
+    event_timestamp: str | None
+
+
+@dataclass
+class TrainingData(Generic[T]):
+    model_store: ContractModelStore[T]
+    inputs: str | None = None
+    entities: Rows | None = None
+    filters: list[tuple[type, pl.Expr]] = field(default_factory=list)
+    start: datetime | None = None
+    end: datetime | None = None
+
+    @property
+    def meta(self) -> ContractMeta:
+        return self.model_store.meta
+
+    def ground_truth_contracts(self) -> list[ContractMeta]:
+        contracts: list[ContractMeta] = []
+        for _, ref in target_fields(self.meta):
+            other = require_meta(ref.contract)
+            if not any(existing is other for existing in contracts):
+                contracts.append(other)
+        if not contracts:
+            raise ValueError(
+                f"'{self.meta.contract.__name__}' has no Regression or Classification targets."
+            )
+        return contracts
+
+    def between(self, start: datetime, end: datetime) -> TrainingData[T]:
+        "Only use ground truths with an event timestamp in the range."
+        return replace(self, start=start, end=end)
+
+    def filter(self, expr: pl.Expr, contract: type | None = None) -> TrainingData[T]:
+        "Filters the ground truth rows."
+        used = contract or self.ground_truth_contracts()[0].contract
+        return replace(self, filters=[*self.filters, (used, expr)])
+
+    def verified(
+        self,
+        kind: str | None = None,
+        by: str | None = None,
+        contract: type | None = None,
+    ) -> TrainingData[T]:
+        """
+        Only use ground truths that are verified, optionally by a kind of actor.
+
+        ```python
+        .verified()               # verified by anyone
+        .verified("human")        # verified by a human
+        .verified(by="mats")      # verified by a specific actor
+        ```
+        """
+        used = require_meta(contract) if contract else self.ground_truth_contracts()[0]
+        expr = _provenance_filter(used, m.VerifiedBy, kind, by, required=True)
+        return replace(self, filters=[*self.filters, (used.contract, expr)])  # type: ignore
+
+    def created_by(
+        self,
+        kind: str | None = None,
+        name: str | None = None,
+        contract: type | None = None,
+    ) -> TrainingData[T]:
+        "Only use ground truths created by a kind of actor, e.g. `created_by('human')`."
+        used = require_meta(contract) if contract else self.ground_truth_contracts()[0]
+        expr = _provenance_filter(used, m.CreatedBy, kind, name, required=True)
+        return replace(self, filters=[*self.filters, (used.contract, expr)])  # type: ignore
+
+    async def ground_truths(self) -> GroundTruthSpine:
+        "Loads the ground truth rows, keyed by the model's entity keys."
+        store = self.model_store.store
+        spine: pl.DataFrame | None = None
+        spine_timestamp: str | None = None
+        targets: dict[str, str] = {}
+
+        for other in self.ground_truth_contracts():
+            if not other.entity_fields:
+                raise ValueError(
+                    f"'{other.contract.__name__}' has no entity keys, and can therefore not be used as a ground truth."
+                )
+            df = await store.feature_view(other.name).all().to_polars()
+
+            for contract, expr in self.filters:
+                if contract is other.contract:
+                    df = df.filter(expr)
+
+            event = other.event_timestamp_field
+            if event is not None and (self.start or self.end):
+                if self.start:
+                    df = df.filter(pl.col(event.name) >= self.start)
+                if self.end:
+                    df = df.filter(pl.col(event.name) <= self.end)
+
+            keys = model_keys_for(self.meta, other)
+            columns: dict[str, str] = dict(keys)
+            for spec, ref in target_fields(self.meta):
+                if ref.contract is other.contract:
+                    columns[ref.column] = ref.column
+                    targets[spec.name] = ref.column
+            if event is not None:
+                columns[event.name] = event.name
+            for marker in (m.CreatedBy, m.VerifiedBy, m.VerifiedAt):
+                for spec in other.fields_with(marker):
+                    columns[spec.name] = spec.name
+
+            df = df.select(
+                [pl.col(source).alias(target) for source, target in columns.items()]
+            )
+
+            if spine is None:
+                spine = df
+                spine_timestamp = event.name if event else None
+                if spine_timestamp is not None:
+                    # Point-in-time joins need a timezone aware timestamp
+                    spine = (
+                        spine.with_columns(
+                            pl.col(spine_timestamp).dt.replace_time_zone("UTC")
+                        )
+                        if spine.schema[spine_timestamp] == pl.Datetime(time_zone=None)
+                        else spine
+                    )
+            else:
+                join_on = list(keys.values())
+                new_columns = [
+                    column
+                    for column in df.columns
+                    if column not in spine.columns or column in join_on
+                ]
+                spine = spine.join(df.select(new_columns), on=join_on, how="left")
+
+        assert spine is not None
+
+        if self.entities is not None:
+            wanted = _to_polars(self.entities)
+            join_on = [
+                key for key in self.model_store.entity_names if key in wanted.columns
+            ]
+            spine = wanted.join(spine, on=join_on, how="left")
+
+        return GroundTruthSpine(spine, targets, spine_timestamp)
+
+    def request(self) -> Any:
+        "Describes the returned columns: the model keys, input features, targets and the ground truth timestamp."
+        from aligned.request.retrieval_request import RetrievalRequest
+        from aligned.schemas.feature import EventTimestamp as EventTimestampSchema
+
+        store = self.model_store.store
+        prediction_view = self.model_store.base.model.predictions_view
+
+        def compiled_feature(ref: ColumnRef[Any]) -> Any:
+            meta = require_meta(ref.contract)
+            view = store.feature_views[meta.name] if meta.kind == "table" else None
+            schema = view.request_all.request_result.features if view else set()
+            for feature in schema:
+                if feature.name == ref.column:
+                    return feature
+            raise ValueError(f"Unable to find {ref}")
+
+        features = {
+            compiled_feature(ref) for ref in self.model_store.input_refs(self.inputs)
+        }
+        features.update(compiled_feature(ref) for _, ref in target_fields(self.meta))
+
+        event_timestamp = None
+        spine = self.ground_truth_contracts()[0]
+        if spine.event_timestamp_field is not None:
+            event_timestamp = EventTimestampSchema(
+                name=spine.event_timestamp_field.name
+            )
+
+        return RetrievalRequest(
+            name=f"{self.meta.name}_training_data",
+            location=self.meta.location,
+            entities=set(prediction_view.entities),
+            features=features,
+            derived_features=set(),
+            event_timestamp=event_timestamp,
+        )
+
+    def job(self) -> SupervisedJob:
+        "The data as the existing `SupervisedJob`, so `train_test`, `train_test_validate` etc. are available."
+        from aligned.retrieval_job import RetrievalJob, SupervisedJob
+
+        request = self.request()
+
+        async def load() -> pl.LazyFrame:
+            ground_truth = await self.ground_truths()
+            df = await self.model_store._load_inputs(
+                ground_truth.frame,
+                self.inputs,
+                event_timestamp_column=ground_truth.event_timestamp,
+            )
+            return df.lazy()
+
+        loaded = RetrievalJob.from_lazy_function(load, request)
+        targets = {ref.column for _, ref in target_fields(self.meta)}
+        return SupervisedJob(loaded, target_columns=targets)
+
+    async def to_polars(self) -> pl.DataFrame:
+        "Entity keys, input features, ground truths and provenance columns."
+        df = await self.job().job.to_polars()
+        targets = [ref.column for _, ref in target_fields(self.meta)]
+        return df.filter(pl.all_horizontal([pl.col(t).is_not_null() for t in targets]))
+
+    async def to_pandas(self) -> Any:
+        return (await self.to_polars()).to_pandas()
+
+    async def features_and_targets(self) -> tuple[pl.DataFrame, pl.DataFrame]:
+        "The input features (X) and the ground truths (y), in the declared input order."
+        df = await self.to_polars()
+        targets = list(dict.fromkeys(ref.column for _, ref in target_fields(self.meta)))
+        return df.select(self.model_store.input_names(self.inputs)), df.select(targets)
+
+    def train_test(self, train_size: float) -> Any:
+        return self.job().train_test(train_size)
+
+    def train_test_validate(self, train_size: float, validate_size: float) -> Any:
+        return self.job().train_test_validate(train_size, validate_size)
+
+
+TRUTH_SUFFIX = "__truth"
+
+
+@dataclass
+class Evaluation(Generic[T]):
+    ground_truth: TrainingData[T]
+    model_versions: list[str] | None = None
+    prediction_before_truth: bool = True
+    features: tuple[ColumnRef[Any], ...] = ()
+    "Extra columns from other contracts, joined onto every row"
+
+    @property
+    def meta(self) -> ContractMeta:
+        return self.ground_truth.meta
+
+    def between(self, start: datetime, end: datetime) -> Evaluation[T]:
+        return replace(self, ground_truth=self.ground_truth.between(start, end))
+
+    def verified(self, kind: str | None = None, by: str | None = None) -> Evaluation[T]:
+        return replace(self, ground_truth=self.ground_truth.verified(kind, by))
+
+    def created_by(
+        self, kind: str | None = None, name: str | None = None
+    ) -> Evaluation[T]:
+        return replace(self, ground_truth=self.ground_truth.created_by(kind, name))
+
+    def for_versions(self, *versions: str) -> Evaluation[T]:
+        return replace(self, model_versions=list(versions))
+
+    def with_features(self, *columns: Any) -> Evaluation[T]:
+        """
+        Adds columns from other contracts to the evaluation rows, e.g. to group by them,
+        or to use them in a custom metric. Values are loaded as of the ground truth's event timestamp.
+
+        ```python
+        evaluation = store.model(EtaPrediction).evaluation().with_features(col(Trip).hour)
+        ```
+        """
+        refs = tuple(as_column_ref(column) for column in columns)
+        return replace(self, features=(*self.features, *refs))
+
+    async def to_polars(self) -> pl.DataFrame:
+        """
+        Predictions joined with their ground truths.
+        Ground truth columns that collide with a prediction column get a `__truth` suffix.
+        Rows where every ground truth is missing are removed.
+
+        Only the latest prediction per entity and model version, made before the ground truth
+        event timestamp, is kept.
+        """
+        model_store = self.ground_truth.model_store
+        predictions = await model_store.base.all_predictions().to_polars()
+        truth = await self.ground_truth.ground_truths()
+
+        version_column = next(
+            (spec.name for spec in self.meta.fields_with(m.ModelVersion)), None
+        )
+        predicted_at = next(
+            (spec.name for spec in self.meta.fields_with(m.PredictedAt)), None
+        )
+
+        if self.model_versions and version_column:
+            predictions = predictions.filter(
+                pl.col(version_column).is_in(self.model_versions)
+            )
+
+        keys = model_store.entity_names
+        truth_df = truth.frame.rename(
+            {
+                column: f"{column}{TRUTH_SUFFIX}"
+                for column in truth.frame.columns
+                if column in predictions.columns and column not in keys
+            }
+        )
+        df = predictions.join(truth_df, on=keys, how="inner")
+
+        truth_ts = truth.event_timestamp
+        if truth_ts is not None and truth_ts not in df.columns:
+            truth_ts = f"{truth_ts}{TRUTH_SUFFIX}"
+        if (
+            self.prediction_before_truth
+            and predicted_at
+            and truth_ts
+            and truth_ts in df.columns
+        ):
+            df = df.filter(pl.col(predicted_at) <= pl.col(truth_ts))
+
+        if predicted_at:
+            group = keys + ([version_column] if version_column else [])
+            df = df.sort(predicted_at).group_by(group, maintain_order=True).last()
+
+        # Rows without any ground truth yet can not be evaluated
+        truth_columns = self._truth_columns(df)
+        if truth_columns:
+            df = df.filter(
+                pl.any_horizontal(
+                    [pl.col(column).is_not_null() for column in truth_columns]
+                )
+            )
+
+        if self.features:
+            df = await model_store._load_columns(
+                df,
+                self.features,
+                event_timestamp_column=truth_ts if truth_ts in df.columns else None,
+            )
+
+        first = [*keys, *([version_column] if version_column else [])]
+        return df.select([*first, *[c for c in df.columns if c not in first]])
+
+    def _truth_column(self, df: pl.DataFrame, ground_truth: ColumnRef[Any]) -> str:
+        "The name of a ground truth column in the evaluation frame."
+        collides = any(spec.name == ground_truth.column for spec in self.meta.fields)
+        if collides:
+            return f"{ground_truth.column}{TRUTH_SUFFIX}"
+        return ground_truth.column
+
+    def _truth_columns(self, df: pl.DataFrame) -> list[str]:
+        columns = [self._truth_column(df, ref) for _, ref in target_fields(self.meta)]
+        return [column for column in dict.fromkeys(columns) if column in df.columns]
+
+    @property
+    def version_column(self) -> str | None:
+        return next((spec.name for spec in self.meta.fields_with(m.ModelVersion)), None)
+
+    def _target_data(self, df: pl.DataFrame) -> list[TargetData]:
+        "The scored rows for every target in the frame."
+        targets: list[TargetData] = []
+
+        def scored(prediction: str, truth: str) -> pl.DataFrame:
+            return df.filter(
+                pl.col(truth).is_not_null() & pl.col(prediction).is_not_null()
+            )
+
+        for spec, ref in target_fields(self.meta):
+            truth = self._truth_column(df, ref)
+            if truth not in df.columns:
+                continue
+            regression = spec.has(m.Regression)
+            targets.append(
+                TargetData(
+                    name=spec.name,
+                    kind="regression" if regression else "classification",
+                    rows=scored(spec.name, truth),
+                    prediction_column=spec.name,
+                    truth_column=truth,
+                    positive=None
+                    if regression or df.schema[truth] != pl.Boolean
+                    else True,
+                )
+            )
+
+        for spec in self.meta.fields_with(m.ProbabilityOf):
+            marker = spec.require(m.ProbabilityOf)
+            truth = self._truth_column(df, as_column_ref(marker.target))
+            if truth not in df.columns:
+                continue
+            targets.append(
+                TargetData(
+                    name=spec.name,
+                    kind="probability",
+                    rows=scored(spec.name, truth),
+                    prediction_column=spec.name,
+                    truth_column=truth,
+                    positive=marker.value,
+                )
+            )
+        return targets
+
+    async def targets(self) -> dict[str, TargetData]:
+        """
+        The raw scored data points for every target, keyed by the output field name.
+        """
+        return {data.name: data for data in self._target_data(await self.to_polars())}
+
+    async def target(self, field: Any) -> TargetData:
+        """
+        The raw scored data points of one target, e.g. to inspect false positives.
+
+        ```python
+        data = await store.model(FraudPrediction).evaluation().target(col(FraudPrediction).is_fraud)
+        data.false_positives()
+        ```
+
+        Args:
+            field: The output field, as `col(Output).field` or its name.
+        """
+        name = field if isinstance(field, str) else as_column_ref(field).column
+        targets = await self.targets()
+        if name not in targets:
+            raise ValueError(
+                f"'{name}' is not a prediction target in '{self.meta.contract.__name__}'. "
+                f"Expected one of {list(targets)}"
+            )
+        return targets[name]
+
+    async def metrics(
+        self,
+        by: Any | Sequence[Any] | None | EllipsisType = ...,
+        custom: Sequence[Metric | MetricFunction]
+        | Mapping[str, MetricFunction]
+        | None = None,
+        defaults: bool = True,
+    ) -> pl.DataFrame:
+        """
+        Computes metrics for every target, grouped by the model version by default.
+
+        Rows with a missing ground truth are not scored, and `<target>_n` is the number
+        of scored rows for each target.
+
+        - Regression: mae, rmse, bias, mape, r2
+        - Classification: accuracy, precision, recall, f1
+        - Probabilities: brier, log_loss, auc
+
+        ```python
+        await evaluation.metrics()                                   # per model version
+        await evaluation.metrics(by=None)                            # everything
+        await evaluation.metrics(by=["model_version", col(Trip).hour])
+        await evaluation.metrics(by=(pl.col("labeled_by").str.split(":").list.first()).alias("labeler"))
+        await evaluation.metrics(custom={"fp": lambda t: t.false_positives().height})
+        ```
+
+        Args:
+            by: Columns to group by. Names, `col(...)` references, which are loaded when needed,
+                or aliased polars expressions. Defaults to the model version column.
+            custom: Custom metrics, in addition to the ones in `@model(metrics=...)`.
+            defaults: Whether to compute the default metrics.
+        """
+        if by is ...:
+            keys: list[GroupKey] = [self.version_column] if self.version_column else []
+        elif by is None:
+            keys = []
+        elif isinstance(by, (str, pl.Expr, ColumnRef)):
+            keys = [by]
+        else:
+            keys = list(by)  # type: ignore
+
+        refs = [key for key in keys if isinstance(key, ColumnRef)]
+        evaluation = self.with_features(*refs) if refs else self
+        df = await evaluation.to_polars()
+
+        group_columns: list[str] = []
+        for key in keys:
+            if isinstance(key, pl.Expr):
+                name = key.meta.output_name()
+                df = df.with_columns(key.alias(name))
+            elif isinstance(key, ColumnRef):
+                name = key.column
+            else:
+                name = key
+            if name not in df.columns:
+                raise ValueError(
+                    f"Unable to group by '{name}'. Available columns: {df.columns}. "
+                    "Use `col(Contract).column` to load columns from other contracts."
+                )
+            group_columns.append(name)
+
+        metrics = [*as_metrics(self.meta.metrics), *as_metrics(custom)]
+
+        def compute(group: pl.DataFrame) -> dict[str, Any]:
+            row: dict[str, Any] = {"n": group.height}
+            for data in self._target_data(group):
+                values: dict[str, Any] = {"n": data.n}
+                if defaults:
+                    values.update(data.default_metrics())
+                for custom_metric in metrics:
+                    values.update(custom_metric.compute(data))
+                row.update(
+                    {f"{data.name}_{key}": value for key, value in values.items()}
+                )
+            return row
+
+        if not group_columns:
+            return pl.DataFrame([compute(df)])
+
+        rows = [
+            {**dict(zip(group_columns, key)), **compute(group)}
+            for key, group in df.partition_by(
+                group_columns, as_dict=True, maintain_order=True
+            ).items()
+        ]
+        if not rows:
+            return pl.DataFrame()
+        return pl.DataFrame(rows).sort(group_columns, nulls_last=True)
+
+
+# ---------------------------------------------------------------------------
+# Store-less prediction
+# ---------------------------------------------------------------------------
+
+
+async def predict(
+    contract: type[T],
+    *rows: Any,
+    using: ExposedModel | Predictor | None = None,
+    version: str | None = None,
+    inputs: str | None = None,
+    rename: dict[str, str] | None = None,
+) -> T:
+    """
+    Runs a model contract on fully specified inputs, without a configured store.
+
+    ```python
+    pred = await predict(EtaPrediction, {"trip_id": 1, "distance_km": 4.2, "hour": 8})
+    ```
+    """
+    from aligned.feature_store import ContractStore
+
+    meta = require_meta(contract)
+    store = ContractStore.empty()
+    for refs in meta.inputs.values():
+        for ref in refs:
+            other = ref if isinstance(ref, type) else getattr(ref, "contract", None)
+            if (
+                other is not None
+                and aligned_meta(other) is not None
+                and require_meta(other).name not in store.feature_views
+            ):
+                store.add(other)
+    for spec, ref in target_fields(meta):
+        if require_meta(ref.contract).name not in store.feature_views:
+            store.add(ref.contract)
+    return await store.model(contract).predict_one(
+        *rows, using=using, version=version, inputs=inputs, rename=rename
+    )

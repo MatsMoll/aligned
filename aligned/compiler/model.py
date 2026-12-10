@@ -557,7 +557,7 @@ def compile_with_metadata(model: Any, metadata: ModelMetadata) -> ModelSchema:
             inference_view.features.add(
                 Feature(
                     var_name,
-                    FeatureType.floating_point(),
+                    feature.dtype or FeatureType.floating_point(),
                     f"The probability of target named {feature_name} being '{feature.of_value}'.",
                 )
             )

@@ -330,6 +330,39 @@ async def check_updates(
         click.echo(output)
 
 
+@cli.command("check")
+@click.argument("modules", nargs=-1, required=True)
+@click.option("--strict", is_flag=True, help="Fail on warnings as well as errors")
+def check_contracts(modules: tuple[str, ...], strict: bool) -> None:
+    """
+    Validates pydantic / SQLModel contracts in the given modules.
+
+    E.g. `aligned check my_project.contracts my_project.models`
+
+    This checks what a type checker can not, such as data types of predictions vs. ground truths,
+    and if a model can be joined with its input and ground truth tables.
+    """
+    import importlib
+
+    from aligned.contracts.check import check, contracts_in
+
+    sys.path.insert(0, os.getcwd())
+    loaded = [importlib.import_module(module) for module in modules]
+    contracts = contracts_in(loaded)
+
+    if not contracts:
+        raise click.ClickException(f"Found no aligned contracts in {', '.join(modules)}")
+
+    issues = check(*contracts)
+    for issue in issues:
+        click.echo(str(issue))
+
+    failing = [issue for issue in issues if strict or issue.severity == "error"]
+    click.echo(f"Checked {len(contracts)} contracts: {len(issues)} issues.")
+    if failing:
+        raise SystemExit(1)
+
+
 @cli.command("serve")
 @click.option(
     "--repo-path",
