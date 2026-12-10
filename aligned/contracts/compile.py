@@ -40,6 +40,8 @@ def _factory_for_dtype(dtype_name: str, spec: FieldSpec) -> FeatureFactory:
         return ff.Int64()
     if dtype_name.startswith("struct"):
         return ff.Json()
+    if dtype_name.startswith("embedding-"):
+        return ff.Embedding(embedding_size=int(dtype_name.split("-", 1)[1]))
     return FeatureType(name=dtype_name).feature_factory
 
 
@@ -143,6 +145,7 @@ def build_view_wrapper(meta: ContractMeta) -> FeatureViewWrapper:
 
     factories: dict[str, Any] = {spec.name: base_factory(spec) for spec in meta.fields}
     _resolve_entities(meta, factories)
+    _add_vector_indexes(meta, factories)
     _ = meta.event_timestamp_field  # Validates that there is at most one
 
     generated = type(meta.contract.__name__, (), dict(factories))
@@ -157,6 +160,42 @@ def build_view_wrapper(meta: ContractMeta) -> FeatureViewWrapper:
         acceptable_freshness=meta.acceptable_freshness,
         unacceptable_freshness=meta.unacceptable_freshness,
     )(generated)
+
+
+def indexed_metadata_names(meta: ContractMeta, indexed: m.Indexed) -> list[str]:
+    "The field names of an index's metadata columns. Raises when they are not in the same contract."
+    names: list[str] = []
+    for column in indexed.metadata:
+        if isinstance(column, str):
+            name = column
+        else:
+            ref = as_column_ref(column)
+            if ref.contract is not meta.contract:
+                raise ValueError(
+                    f"Index metadata must be columns of '{meta.contract.__name__}', got {ref}"
+                )
+            name = ref.column
+        if name not in {spec.name for spec in meta.fields}:
+            raise ValueError(
+                f"Unknown index metadata column '{name}' in '{meta.contract.__name__}'"
+            )
+        names.append(name)
+    return names
+
+
+def _add_vector_indexes(meta: ContractMeta, factories: dict[str, Any]) -> None:
+    from aligned.compiler import feature_factory as ff
+
+    for spec in meta.fields_with(m.Indexed):
+        indexed = spec.require(m.Indexed)
+        factory = factories[spec.name]
+        if not isinstance(factory, ff.Embedding):
+            raise ValueError(
+                f"'{meta.contract.__name__}.{spec.name}' is Indexed, but is not a Vector. "
+                "Add a `Vector(size)` marker."
+            )
+        metadata = [factories[name] for name in indexed_metadata_names(meta, indexed)]
+        factory.indexed(indexed.storage, metadata=metadata)
 
 
 def target_factory(ref: ColumnRef[Any]) -> FeatureFactory:
@@ -199,6 +238,13 @@ def build_model_wrapper(meta: ContractMeta) -> ModelContractWrapper:
     from aligned.compiler import feature_factory as ff
     from aligned.compiler.model import FeatureInputVersions, model_contract
     from aligned.exposed_model.interface import ExposedModel
+
+    indexed = meta.fields_with(m.Indexed)
+    if indexed:
+        raise ValueError(
+            f"'{meta.contract.__name__}.{indexed[0].name}' is Indexed, but vector indexes are only "
+            "supported on @table contracts, not on model outputs."
+        )
 
     factories: dict[str, Any] = {}
     classification_by_target: dict[ColumnRef[Any], Any] = {}

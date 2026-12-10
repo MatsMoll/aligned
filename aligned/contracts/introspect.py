@@ -198,6 +198,10 @@ def infer_dtype_name(spec: FieldSpec) -> str:
 
     Explicit `Dtype` markers win over the inferred type.
     """
+    vector = spec.marker(m.Vector)
+    if vector is not None:
+        return f"embedding-{vector.size}"
+
     explicit = spec.marker(m.Dtype)
     if explicit is not None:
         return explicit.name

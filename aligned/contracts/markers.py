@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Sequence, TypeVar
 
 T = TypeVar("T")
 
@@ -251,6 +251,59 @@ class Float32(Dtype):
 @dataclass(frozen=True)
 class Float64(Dtype):
     name: str = "float64"
+
+
+# ---------------------------------------------------------------------------
+# Embeddings
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Vector(Marker):
+    """
+    The field is an embedding vector with a fixed size, e.g. `list[float]`.
+    Compiles to aligned's `embedding-<size>` type.
+
+    ```python
+    class Document(BaseModel):
+        id: Annotated[int, EntityKey()]
+        title: str
+        vector: Annotated[list[float], Vector(384)]
+    ```
+    """
+
+    size: int
+
+
+@dataclass(frozen=True)
+class Indexed(Marker):
+    """
+    Stores a `Vector` field in a vector index, so it can be searched.
+    Only supported on tables, not on model outputs.
+
+    ```python
+    @table(source=...)
+    class Document(BaseModel):
+        id: Annotated[int, EntityKey()]
+        title: str
+        vector: Annotated[
+            list[float],
+            Vector(384),
+            Indexed(RedisConfig.from_env().vector_index("docs"), metadata=["title"]),
+        ]
+    ```
+
+    Args:
+        storage: The aligned `VectorStorage` that holds the index.
+        metadata: Columns in the same table that are stored with the vector, given as field names.
+            `col(Table).column` also works, but not inside the class that is being defined.
+    """
+
+    storage: Any
+    metadata: Sequence[Any] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "metadata", tuple(self.metadata))
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal, Optional
 
@@ -14,12 +15,14 @@ from aligned.contracts import (
     CreatedBy,
     EntityKey,
     EventTimestamp,
+    Indexed,
     Int16,
     ModelVersion,
     PredictedAt,
     ProbabilityOf,
     References,
     Regression,
+    Vector,
     VerifiedBy,
     assert_valid,
     check,
@@ -41,6 +44,7 @@ from aligned.feature_store import ContractStore
 from aligned.feature_view.feature_view import FeatureViewWrapper
 from aligned.schemas.feature_view import CompiledFeatureView
 from aligned.schemas.model import Model as ModelSchema
+from aligned.schemas.vector_storage import VectorStorage
 from aligned.sources.in_mem_source import InMemorySource
 
 # Trips end in the future, so predictions made in the tests are made before the ground truth
@@ -1076,3 +1080,118 @@ async def test_label_coverage() -> None:
         ValueError, match="Coverage can only be grouped by prediction columns"
     ):
         await churn.evaluation().coverage(by="churned__truth")
+
+
+# ---------------------------------------------------------------------------
+# Embeddings
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FakeVectorStorage(VectorStorage):
+    name: str = "docs"
+    type_name: str = "fake-vector-storage"
+
+
+documents = pl.DataFrame(
+    {
+        "id": [1, 2],
+        "title": ["Cheap flights", "Fjord cruises"],
+        "vector": [[0.1, 0.2, 0.3], [0.3, 0.2, 0.1]],
+    }
+)
+
+
+@table(source=InMemorySource(documents))
+class Document(BaseModel):
+    id: Annotated[int, EntityKey()]
+    title: str
+    vector: Annotated[
+        list[float], Vector(3), Indexed(FakeVectorStorage(), metadata=["title"])
+    ]
+
+
+def embed_titles(df: pl.DataFrame) -> list[list[float]]:
+    return [[float(len(title)), 0.0, 1.0] for title in df["title"]]
+
+
+@model(
+    inputs=[col(Document).title], default_model=embed_titles, default_version="len-1"
+)
+class TitleEmbedding(BaseModel):
+    doc_id: Annotated[int, EntityKey(), References(col(Document).id)]
+    vector: Annotated[list[float], Vector(3)]
+    model_version: Annotated[str, ModelVersion()]
+    predicted_at: Annotated[datetime, PredictedAt()]
+
+
+def test_vector_compiles_to_embedding() -> None:
+    spec = next(spec for spec in fields_of(Document) if spec.name == "vector")
+    assert infer_dtype_name(spec) == "embedding-3"
+
+    view = compiled_view(Document)
+    vector = next(feature for feature in view.features if feature.name == "vector")
+    assert vector.dtype.is_embedding
+    assert vector.dtype.embedding_size() == 3
+
+    assert len(view.indexes or []) == 1
+    index = (view.indexes or [])[0]
+    assert index.vector_dim == 3
+    assert index.vector.name == "vector"
+    assert [feature.name for feature in index.metadata] == ["title"]
+    assert [entity.name for entity in index.entities] == ["id"]
+    assert isinstance(index.storage, FakeVectorStorage)
+
+    output = compiled_model(TitleEmbedding).predictions_view
+    assert [feature.name for feature in output.embeddings()] == ["vector"]
+
+    assert check(Document, TitleEmbedding) == []
+
+
+@pytest.mark.asyncio
+async def test_vectors_load_and_predict() -> None:
+    contract_store = ContractStore.with_contracts(Document, TitleEmbedding)
+
+    docs = await contract_store.table(Document).all().to_models()
+    assert [doc.vector for doc in docs] == documents["vector"].to_list()
+
+    embedding = await contract_store.model(TitleEmbedding).predict_one(
+        {"doc_id": 1, "title": "Oslo"}
+    )
+    assert embedding.vector == [4.0, 0.0, 1.0]
+    assert embedding.model_version == "len-1"
+
+    many = (
+        await contract_store.model(TitleEmbedding)
+        .predict({"doc_id": [1, 2]})
+        .to_polars()
+    )
+    assert many["vector"].to_list() == [[13.0, 0.0, 1.0], [13.0, 0.0, 1.0]]
+
+
+def test_vector_checks() -> None:
+    @table(source=InMemorySource.empty())
+    class BadVectors(BaseModel):
+        id: Annotated[int, EntityKey()]
+        text: Annotated[str, Vector(3)]
+        no_vector: Annotated[list[float], Indexed(FakeVectorStorage())]
+        bad_metadata: Annotated[
+            list[float], Vector(3), Indexed(FakeVectorStorage(), metadata=["missing"])
+        ]
+
+    messages = {issue.field: issue.message for issue in check(BadVectors)}
+    assert "must be a list of floats" in messages["text"]
+    assert "need a `Vector(size)` marker" in messages["no_vector"]
+    assert "Unknown index metadata column 'missing'" in messages["bad_metadata"]
+
+    @model(inputs=[col(Document).title])
+    class IndexedOutput(BaseModel):
+        doc_id: Annotated[int, EntityKey(), References(col(Document).id)]
+        vector: Annotated[list[float], Vector(3), Indexed(FakeVectorStorage())]
+
+    issues = check(IndexedOutput)
+    assert any(
+        "only supported on @table contracts" in issue.message for issue in issues
+    )
+    with pytest.raises(ValueError, match="only supported on @table contracts"):
+        compiled_model(IndexedOutput)

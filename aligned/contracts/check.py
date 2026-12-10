@@ -14,13 +14,15 @@ Or from the command line with `aligned check my_project.contracts`.
 
 from __future__ import annotations
 
+from collections import abc
 from dataclasses import dataclass
-from typing import Any, Iterable, Literal
+from typing import Any, Iterable, Literal, Sequence, get_args, get_origin
 
 from aligned.contracts import markers as m
 from aligned.contracts.col import ColumnRef, model_field_names
 from aligned.contracts.decorators import ContractMeta, aligned_meta
-from aligned.contracts.introspect import infer_dtype_name
+from aligned.contracts.compile import indexed_metadata_names
+from aligned.contracts.introspect import FieldSpec, infer_dtype_name
 
 
 @dataclass(frozen=True)
@@ -114,6 +116,8 @@ class _Checker:
                     f"The lower bound {bounds.lower} is above the upper bound {bounds.upper}",
                 )
 
+            self.check_vector(meta, spec)
+
             reference = spec.marker(m.References)
             if reference is not None:
                 resolved = self.resolve(meta, spec.name, reference.column)
@@ -127,6 +131,42 @@ class _Checker:
                             spec.name,
                             f"References {other.contract.__name__}.{column} of type '{theirs}', but is '{own}'",
                         )
+
+    def check_vector(self, meta: ContractMeta, spec: FieldSpec) -> None:
+        vector = spec.marker(m.Vector)
+        indexed = spec.marker(m.Indexed)
+
+        if vector is not None:
+            if vector.size <= 0:
+                self.error(
+                    meta, spec.name, f"Vector size must be positive, got {vector.size}"
+                )
+            origin = get_origin(spec.annotation)
+            args = get_args(spec.annotation)
+            is_float_list = origin in (list, tuple, Sequence, abc.Sequence) and all(
+                arg in (float, int, Ellipsis) for arg in args
+            )
+            if not is_float_list:
+                self.error(
+                    meta,
+                    spec.name,
+                    f"A Vector must be a list of floats, e.g. `list[float]`, got {spec.annotation}",
+                )
+
+        if indexed is None:
+            return
+        if vector is None:
+            self.error(meta, spec.name, "Indexed fields need a `Vector(size)` marker")
+        if meta.kind == "model":
+            self.error(
+                meta,
+                spec.name,
+                "Vector indexes are only supported on @table contracts, not on model outputs",
+            )
+        try:
+            indexed_metadata_names(meta, indexed)
+        except ValueError as error:
+            self.error(meta, spec.name, str(error))
 
     def check_join(
         self, model: ContractMeta, other: ContractMeta, purpose: str
