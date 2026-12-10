@@ -846,3 +846,32 @@ async def test_contract_level_metrics() -> None:
 
     row = (await eta.evaluation().metrics()).to_dicts()[0]
     assert row["duration_s_p90_abs_error"] == 300.0
+
+
+@pytest.mark.asyncio
+async def test_online_evaluation_with_shadow_model() -> None:
+    contract_store = store()
+    eta = contract_store.model(EtaPrediction)
+
+    # Serving: one prediction per request, written to the online source
+    for trip_id in [1, 2, 3]:
+        await eta.predict_one({"trip_id": trip_id}, store_online=True)
+
+    # A shadow model predicts the same entities under its own version
+    await eta.predict(
+        {"trip_id": [1, 2, 3]},
+        using=lambda df: df["distance_km"] * 50,
+        version="shadow",
+    ).upsert_online()
+
+    # The online source keeps the latest prediction per entity and model version
+    await eta.predict({"trip_id": [1]}).upsert_online()
+    online = contract_store.online().model(EtaPrediction)
+    assert (await online.base.all_predictions().to_polars()).height == 6
+
+    metrics = await online.evaluation().metrics()
+    assert metrics["model_version"].to_list() == ["linear-1", "shadow"]
+    assert metrics["duration_s_n"].to_list() == [3, 3]
+
+    # Nothing was written to the offline output source
+    assert (await eta.evaluation().to_polars()).is_empty()

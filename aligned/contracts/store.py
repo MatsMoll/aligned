@@ -1139,7 +1139,7 @@ class Evaluation(Generic[T]):
         event timestamp, is kept.
         """
         model_store = self.ground_truth.model_store
-        predictions = await model_store.base.all_predictions().to_polars()
+        predictions = await self._predictions()
         truth = await self.ground_truth.ground_truths()
 
         version_column = next(
@@ -1197,6 +1197,22 @@ class Evaluation(Generic[T]):
 
         first = [*keys, *([version_column] if version_column else [])]
         return df.select([*first, *[c for c in df.columns if c not in first]])
+
+    async def _predictions(self) -> pl.DataFrame:
+        from aligned.sources.in_mem_source import InMemorySource
+
+        model_store = self.ground_truth.model_store
+        source = model_store.store.sources.get(self.meta.location)
+        if isinstance(source, InMemorySource) and source.data.is_empty():
+            # Nothing has been written yet, so the source may not have a usable schema
+            view = model_store.base.model.predictions_view
+            features = [*view.entities, *view.full_schema]
+            if view.event_timestamp:
+                features.append(view.event_timestamp.as_feature())
+            return pl.DataFrame(
+                schema={feature.name: feature.dtype.polars_type for feature in features}
+            )
+        return await model_store.base.all_predictions().to_polars()
 
     def _truth_column(self, df: pl.DataFrame, ground_truth: ColumnRef[Any]) -> str:
         "The name of a ground truth column in the evaluation frame."
