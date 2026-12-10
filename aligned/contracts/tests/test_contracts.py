@@ -12,16 +12,20 @@ from pydantic import BaseModel, Field
 from aligned import Float32 as AlignedFloat32
 from aligned.contracts import (
     Classification,
+    Corrections,
+    Cost,
     CreatedBy,
     EntityKey,
     EventTimestamp,
     Indexed,
     Int16,
+    Latency,
     ModelVersion,
     PredictedAt,
     ProbabilityOf,
     References,
     Regression,
+    Shown,
     Vector,
     VerifiedBy,
     assert_valid,
@@ -29,6 +33,7 @@ from aligned.contracts import (
     col,
     model,
     predict,
+    record_cost,
     table,
 )
 from aligned.contracts.check import ContractValidationError
@@ -1195,3 +1200,305 @@ def test_vector_checks() -> None:
     )
     with pytest.raises(ValueError, match="only supported on @table contracts"):
         compiled_model(IndexedOutput)
+
+
+# ---------------------------------------------------------------------------
+# Corrections: only changed suggestions are stored, silence means accepted
+# ---------------------------------------------------------------------------
+
+HOUR = timedelta(hours=1)
+RECENT = datetime.now(timezone.utc) - HOUR
+
+
+@table(
+    source=InMemorySource(
+        pl.DataFrame({"id": [1, 2, 3, 4, 5], "subject": ["a", "b", "c", "d", "e"]})
+    )
+)
+class Ticket(BaseModel):
+    id: Annotated[int, EntityKey()]
+    subject: str
+
+
+category_changes = pl.DataFrame(
+    {
+        "ticket_id": [2, 3],
+        "category": ["account", "bug"],
+        "changed_by": ["human:kari", "human:ola"],
+        "changed_at": [T0 + HOUR, T0 + 2 * HOUR],
+    }
+)
+
+
+@table(source=InMemorySource(category_changes))
+class CategoryChange(BaseModel):
+    ticket_id: Annotated[int, EntityKey(), References(col(Ticket).id)]
+    category: str
+    changed_by: Annotated[str, CreatedBy()]
+    changed_at: Annotated[datetime, EventTimestamp()]
+
+
+@model(inputs=[col(Ticket).subject], output_source=InMemorySource.empty())
+class TicketCategory(BaseModel):
+    ticket_id: Annotated[int, EntityKey(), References(col(Ticket).id)]
+    category: Annotated[
+        str,
+        Classification(col(CategoryChange).category),
+        Corrections(accept_after=timedelta(hours=24)),
+    ]
+    shown: Annotated[bool, Shown()]
+    model_version: Annotated[str, ModelVersion()]
+    predicted_at: Annotated[datetime, PredictedAt()]
+
+
+@model(inputs=[col(Ticket).subject], output_source=InMemorySource.empty())
+class UnshownTicketCategory(BaseModel):
+    ticket_id: Annotated[int, EntityKey(), References(col(Ticket).id)]
+    category: Annotated[
+        str, Classification(col(CategoryChange).category), Corrections()
+    ]
+    model_version: Annotated[str, ModelVersion()]
+    predicted_at: Annotated[datetime, PredictedAt()]
+
+
+triage_predictions = pl.DataFrame(
+    {
+        "ticket_id": [1, 2, 3, 4, 5, 5, 1, 2, 3, 4],
+        "category": ["billing", "bug", "bug", "other", "billing", "account"]
+        + ["billing", "account", "other", "other"],
+        "shown": [True] * 6 + [False] * 4,
+        "model_version": ["v3"] * 6 + ["v4"] * 4,
+        "predicted_at": [T0, T0, T0, RECENT, T0, T0 + 2 * HOUR] + [T0, T0, T0, RECENT],
+    }
+)
+# ticket 1: accepted · 2: corrected · 3: confirmed · 4: pending
+# ticket 5: a suggestion replaced by a new one, both accepted
+
+
+async def triage_store() -> ContractStore:
+    contract_store = ContractStore.with_contracts(
+        Ticket, CategoryChange, TicketCategory, UnshownTicketCategory
+    )
+    for contract in (TicketCategory, UnshownTicketCategory):
+        await contract_store.insert_into(
+            require_meta(contract).location, triage_predictions
+        )
+    return contract_store
+
+
+@pytest.mark.asyncio
+async def test_corrections_resolve_label_states() -> None:
+    triage = (await triage_store()).model(TicketCategory)
+
+    evaluation = await triage.evaluation().for_versions("v3").to_polars()
+    rows = evaluation.sort("ticket_id", "predicted_at").select(
+        "ticket_id", "category", "category__truth", "label_state"
+    )
+    assert rows.rows() == [
+        (1, "billing", "billing", "accepted"),
+        (2, "bug", "account", "corrected"),
+        (3, "bug", "bug", "confirmed"),
+        (5, "billing", "billing", "accepted"),
+        (5, "account", "account", "accepted"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_corrections_metrics_and_shadow_models() -> None:
+    triage = (await triage_store()).model(TicketCategory)
+
+    metrics = {
+        row["model_version"]: row
+        for row in (await triage.evaluation().metrics()).to_dicts()
+    }
+    shown, shadow = metrics["v3"], metrics["v4"]
+
+    assert shown["n_pending"] == 1
+    assert (shown["n_corrected"], shown["n_confirmed"], shown["n_accepted"]) == (
+        1,
+        1,
+        3,
+    )
+    # For the shown version, accuracy is the acceptance rate
+    assert shown["acceptance_rate"] == pytest.approx(0.8)
+    assert shown["category_accuracy"] == pytest.approx(0.8)
+
+    # The shadow model is scored against the final labels, and has no label states
+    assert shadow["n"] == 3
+    assert shadow["category_accuracy"] == pytest.approx(2 / 3)
+    assert shadow["n_pending"] is None
+    assert shadow["n_predictions"] == 4
+    assert shadow["n_labeled"] == 3
+
+    # Only rows a user labeled, to avoid counting silence as agreement
+    explicit = await triage.evaluation().corrections_only().metrics()
+    assert dict(zip(explicit["model_version"], explicit["n"])) == {"v3": 2, "v4": 2}
+
+    by_state = await triage.evaluation().for_versions("v3").metrics(by="label_state")
+    assert dict(zip(by_state["label_state"], by_state["category_accuracy"])) == {
+        "accepted": 1.0,
+        "confirmed": 1.0,
+        "corrected": 0.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_corrections_training_data() -> None:
+    triage = (await triage_store()).model(TicketCategory)
+
+    data = (await triage.training_data().to_polars()).sort("ticket_id", "category")
+    assert data.select("ticket_id", "subject", "category", "label_state").rows() == [
+        (1, "a", "billing", "accepted"),
+        (2, "b", "account", "corrected"),
+        (3, "c", "bug", "confirmed"),
+        (5, "e", "account", "accepted"),
+        (5, "e", "billing", "accepted"),
+    ]
+    assert not any(column.startswith("__") for column in data.columns)
+
+    explicit = await triage.training_data().corrections_only().to_polars()
+    assert sorted(explicit["ticket_id"].to_list()) == [2, 3]
+
+    human = await triage.training_data().created_by("human").to_polars()
+    assert sorted(human["ticket_id"].to_list()) == [2, 3]
+
+
+@pytest.mark.asyncio
+async def test_corrections_need_shown_with_multiple_versions() -> None:
+    unshown = (await triage_store()).model(UnshownTicketCategory)
+    with pytest.raises(ValueError, match="Add a `Shown\\(\\)` field"):
+        await unshown.evaluation().to_polars()
+
+
+def test_corrections_checks() -> None:
+    assert check(TicketCategory, UnshownTicketCategory) == []
+
+    @table(source=InMemorySource.empty())
+    class TimelessChange(BaseModel):
+        ticket_id: Annotated[int, EntityKey()]
+        category: str
+        priority: float
+
+    @model(inputs=[col(Ticket).subject])
+    class BadCorrections(BaseModel):
+        ticket_id: Annotated[int, EntityKey(), References(col(Ticket).id)]
+        category: Annotated[
+            str, Classification(col(TimelessChange).category), Corrections()
+        ]
+        priority: Annotated[float, Regression(col(TimelessChange).priority)]
+        note: Annotated[str, Corrections()]
+        shown: Annotated[str, Shown()]
+
+    messages = [str(issue) for issue in check(BadCorrections)]
+    expected = [
+        "A Shown field must be a bool",
+        "needs a Regression or Classification target",
+        "Either every target or no target can be corrections",
+        "need a PredictedAt field",
+        "needs an EventTimestamp",
+    ]
+    for text in expected:
+        assert any(text in message for message in messages), (text, messages)
+
+
+# ---------------------------------------------------------------------------
+# Latency and cost
+# ---------------------------------------------------------------------------
+
+
+@model(inputs=[col(Ticket).subject], output_source=InMemorySource.empty())
+class TicketSummary(BaseModel):
+    ticket_id: Annotated[int, EntityKey(), References(col(Ticket).id)]
+    summary: str
+    latency_ms: Annotated[float, Latency()]
+    total_latency_s: Annotated[float, Latency(unit="s", scope="total")]
+    cost_usd: Annotated[Optional[float], Cost(per_call=0.01)]
+    model_version: Annotated[str, ModelVersion()]
+    predicted_at: Annotated[datetime, PredictedAt()]
+
+
+async def summarize(features: pl.DataFrame) -> pl.DataFrame:
+    import asyncio
+
+    await asyncio.sleep(0.02)
+    record_cost(0.03)  # e.g. from an LLM response's token usage
+    return pl.DataFrame(
+        {"summary": [f"About {subject}" for subject in features["subject"]]}
+    )
+
+
+@pytest.mark.asyncio
+async def test_latency_and_cost_are_added_when_predicting() -> None:
+    contract_store = ContractStore.with_contracts(Ticket, TicketSummary)
+    summaries = contract_store.model(TicketSummary)
+
+    one = await summaries.predict_one(
+        {"ticket_id": 1}, using=summarize, version="llm-1"
+    )
+    assert one.latency_ms >= 20
+    assert one.total_latency_s >= one.latency_ms / 1000
+    assert one.cost_usd == pytest.approx(0.04)
+
+    # Batches spread the per call and recorded costs over the rows
+    batch = await summaries.predict(
+        {"ticket_id": [1, 2, 3, 4]}, using=summarize, version="llm-1"
+    ).store()
+    assert batch["cost_usd"].to_list() == pytest.approx([0.01] * 4)
+    assert batch["latency_ms"].n_unique() == 1
+
+    # Values returned by the model win
+    def with_own_cost(features: pl.DataFrame) -> pl.DataFrame:
+        return pl.DataFrame(
+            {"summary": ["x"] * features.height, "cost_usd": [1.0] * features.height}
+        )
+
+    own = await summaries.predict(
+        {"ticket_id": [1]}, using=with_own_cost, version="own"
+    ).store()
+    assert own["cost_usd"].to_list() == [1.0]
+
+
+@pytest.mark.asyncio
+async def test_latency_and_cost_in_evaluation() -> None:
+    contract_store = ContractStore.with_contracts(
+        Ticket, CategoryChange, TicketCategoryWithUsage
+    )
+    triage = contract_store.model(TicketCategoryWithUsage)
+
+    def classify(features: pl.DataFrame) -> list[str]:
+        record_cost(0.02)
+        return ["bug"] * features.height
+
+    await triage.predict({"ticket_id": [2, 3]}, using=classify, version="llm-1").store()
+
+    metrics = await triage.evaluation(prediction_before_truth=False).metrics()
+    row = metrics.to_dicts()[0]
+    assert row["n_predictions"] == 2
+    assert row["cost_usd_total"] == pytest.approx(0.02)
+    assert row["cost_usd_mean"] == pytest.approx(0.01)
+    assert row["latency_ms_p95"] >= 0
+    assert "latency_ms_p50" in metrics.columns
+
+
+@model(inputs=[col(Ticket).subject], output_source=InMemorySource.empty())
+class TicketCategoryWithUsage(BaseModel):
+    ticket_id: Annotated[int, EntityKey(), References(col(Ticket).id)]
+    category: Annotated[str, Classification(col(CategoryChange).category)]
+    latency_ms: Annotated[float, Latency()]
+    cost_usd: Annotated[Optional[float], Cost()]
+    model_version: Annotated[str, ModelVersion()]
+    predicted_at: Annotated[datetime, PredictedAt()]
+
+
+def test_usage_checks() -> None:
+    assert check(TicketSummary, TicketCategoryWithUsage) == []
+
+    @model(inputs=[col(Ticket).subject])
+    class BadUsage(BaseModel):
+        ticket_id: Annotated[int, EntityKey(), References(col(Ticket).id)]
+        latency: Annotated[str, Latency()]
+        cost: Annotated[float, Cost()]
+
+    issues = {issue.field: issue for issue in check(BadUsage)}
+    assert "must be a float" in issues["latency"].message
+    assert issues["cost"].severity == "warning"

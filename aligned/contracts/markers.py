@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, Generic, Sequence, TypeVar
+from typing import Any, Generic, Literal, Sequence, TypeVar
 
 T = TypeVar("T")
 
@@ -164,6 +164,84 @@ class RecRank(Marker):
 # ---------------------------------------------------------------------------
 # Provenance
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Corrections(Marker):
+    """
+    The target's ground truths are corrections of the shown predictions.
+
+    The ground truth table only contains a row when a user changed (or re-selected) the
+    suggestion. A shown prediction without a correction counts as accepted, and therefore
+    correct, once `accept_after` has passed. Until then it is pending.
+
+    ```python
+    class TicketCategory(BaseModel):
+        category: Annotated[
+            str,
+            Classification(col(CategoryChange).category),
+            Corrections(accept_after=timedelta(hours=24)),
+        ]
+    ```
+
+    Every shown prediction gets a `label_state`:
+
+    - `corrected`: a correction changed the prediction
+    - `confirmed`: a correction with the same value as the prediction
+    - `accepted`: no correction within `accept_after`
+    - `pending`: no correction yet, and `accept_after` has not passed
+    """
+
+    accept_after: timedelta = timedelta(0)
+
+
+@dataclass(frozen=True)
+class Shown(Marker):
+    """
+    A boolean output field that is true when the prediction was shown to the user,
+    and could therefore be corrected. Needed when multiple model versions predict the
+    same entities, e.g. with shadow models, as only the shown predictions are accepted
+    by default. Without it, every prediction is assumed to be shown.
+    """
+
+
+@dataclass(frozen=True)
+class Latency(Marker):
+    """
+    How long the prediction took. Filled automatically by `predict`, unless the model
+    returns the column itself.
+
+    For a batch, every row gets the duration of the whole call.
+
+    Args:
+        unit: `ms` or `s`.
+        scope: `model` only times the model call, while `total` also includes loading
+            the input features.
+    """
+
+    unit: Literal["ms", "s"] = "ms"
+    scope: Literal["model", "total"] = "model"
+
+
+@dataclass(frozen=True)
+class Cost(Marker):
+    """
+    What the prediction cost. Filled automatically by `predict`, unless the model returns
+    the column itself, as `per_row + (per_call + recorded) / rows`, where `recorded` is what
+    the model reported with `record_cost(...)` during the call.
+
+    When no price is set and nothing is recorded, the cost is unknown and left empty,
+    so the field should then be optional.
+
+    ```python
+    cost_usd: Annotated[float | None, Cost()]                      # reported by the model
+    cost_usd: Annotated[float, Cost(per_row=0.0004)]               # a fixed price
+    ```
+    """
+
+    per_row: float = 0.0
+    per_call: float = 0.0
+    currency: str = "USD"
 
 
 @dataclass(frozen=True)

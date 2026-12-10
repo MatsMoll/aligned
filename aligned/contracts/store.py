@@ -222,6 +222,14 @@ def target_fields(meta: ContractMeta) -> list[tuple[Any, ColumnRef[Any]]]:
     return targets
 
 
+def corrections_of(meta: ContractMeta) -> m.Corrections | None:
+    "The `Corrections` marker of a model, when its ground truths are corrections."
+    markers = [spec.require(m.Corrections) for spec in meta.fields_with(m.Corrections)]
+    if not markers:
+        return None
+    return max(markers, key=lambda marker: marker.accept_after)
+
+
 # ---------------------------------------------------------------------------
 # Predictions
 # ---------------------------------------------------------------------------
@@ -561,7 +569,33 @@ class ContractModelStore(Generic[T]):
             if spec.name not in df.columns:
                 df = df.with_columns(pl.lit(now).alias(spec.name))
 
-        return self._conform(df)
+        # Conformed to the contract after the latency and cost are added
+        return df
+
+    def _with_usage(self, df: pl.DataFrame, usage: _Usage) -> pl.DataFrame:
+        "Fills Latency and Cost fields that the model did not return itself."
+        for spec in self.meta.fields_with(m.Latency):
+            if spec.name in df.columns and df[spec.name].null_count() < df.height:
+                continue
+            marker = spec.require(m.Latency)
+            seconds = (
+                usage.model_seconds if marker.scope == "model" else usage.total_seconds
+            )
+            value = seconds * 1000 if marker.unit == "ms" else seconds
+            df = df.with_columns(pl.lit(value, pl.Float64).alias(spec.name))
+
+        for spec in self.meta.fields_with(m.Cost):
+            if spec.name in df.columns and df[spec.name].null_count() < df.height:
+                continue
+            marker = spec.require(m.Cost)
+            priced = marker.per_row or marker.per_call
+            if not priced and usage.recorded_cost is None:
+                value = None
+            else:
+                shared = marker.per_call + (usage.recorded_cost or 0.0)
+                value = marker.per_row + shared / max(df.height, 1)
+            df = df.with_columns(pl.lit(value, pl.Float64).alias(spec.name))
+        return df
 
     def _conform(self, df: pl.DataFrame) -> pl.DataFrame:
         "Selects and casts the columns in the output contract."
@@ -643,10 +677,25 @@ class ContractModelStore(Generic[T]):
         predictor = self._resolve_predictor(using)
 
         async def compute() -> pl.DataFrame:
+            from time import perf_counter
+
+            from aligned.contracts.usage import collect_costs
+
             used_version = await self._resolve_version(predictor, using, version)
+            started = perf_counter()
             inputs_df = await self._load_inputs(_to_polars(entities), inputs)
-            output = await self._run(inputs_df, predictor, inputs)
-            return self._normalize_output(output, inputs_df, rename, used_version)
+            model_started = perf_counter()
+            with collect_costs() as costs:
+                output = await self._run(inputs_df, predictor, inputs)
+            finished = perf_counter()
+
+            df = self._normalize_output(output, inputs_df, rename, used_version)
+            usage = _Usage(
+                model_seconds=finished - model_started,
+                total_seconds=finished - started,
+                recorded_cost=sum(costs) if costs else None,
+            )
+            return self._conform(self._with_usage(df, usage))
 
         return PredictionResult(self, compute)
 
@@ -840,6 +889,37 @@ class ContractModelStore(Generic[T]):
         else:
             await store.upsert_into(location, df)
 
+    async def _stored_predictions(
+        self, where: Literal["offline", "online"] = "offline"
+    ) -> pl.DataFrame:
+        "Every stored prediction, from the output source or the online source."
+        from aligned.model_store import ModelFeatureStore
+        from aligned.sources.in_mem_source import InMemorySource
+
+        location = self.meta.location
+        store = self.store
+
+        if where == "online":
+            if location not in store.online_sources:
+                raise ValueError(
+                    f"'{self.contract.__name__}' has no online source to evaluate. "
+                    "Set `online=...` in the @model decorator."
+                )
+            store = store.online()
+
+        source = store.sources.get(location)
+        if isinstance(source, InMemorySource) and source.data.is_empty():
+            # Nothing has been written yet, so the source may not have a usable schema
+            view = self.base.model.predictions_view
+            features = [*view.entities, *view.full_schema]
+            if view.event_timestamp:
+                features.append(view.event_timestamp.as_feature())
+            return pl.DataFrame(
+                schema={feature.name: feature.dtype.polars_type for feature in features}
+            )
+        base = ModelFeatureStore(self.base.model, store)
+        return await base.all_predictions().to_polars()
+
     # -- Training and evaluation ---------------------------------------------------
 
     def training_data(
@@ -886,7 +966,7 @@ class ContractModelStore(Generic[T]):
                 from the offline sources.
         """
         return Evaluation(
-            TrainingData(self),
+            TrainingData(self, predictions=predictions),
             prediction_before_truth=prediction_before_truth,
             predictions=predictions,
         )
@@ -932,9 +1012,37 @@ class TrainingData(Generic[T]):
     start: datetime | None = None
     end: datetime | None = None
 
+    predictions: Literal["offline", "online"] = "offline"
+    "Where shown predictions are read from, when the ground truths are corrections"
+
+    states: tuple[LabelState, ...] | None = None
+    "The label states to keep, when the ground truths are corrections"
+
     @property
     def meta(self) -> ContractMeta:
         return self.model_store.meta
+
+    @property
+    def corrections(self) -> m.Corrections | None:
+        return corrections_of(self.meta)
+
+    def label_states(self, *states: LabelState) -> TrainingData[T]:
+        """
+        Only keep ground truths in the given states, when the ground truths are corrections.
+
+        ```python
+        .label_states("corrected", "confirmed")   # only rows a user explicitly labeled
+        ```
+        """
+        if self.corrections is None:
+            raise ValueError(
+                f"'{self.meta.contract.__name__}' has no `Corrections` target, so there are no label states."
+            )
+        return replace(self, states=states)
+
+    def corrections_only(self) -> TrainingData[T]:
+        "Only rows where a user changed or re-selected the prediction. Excludes silent acceptances."
+        return self.label_states("corrected", "confirmed")
 
     def ground_truth_contracts(self) -> list[ContractMeta]:
         contracts: list[ContractMeta] = []
@@ -949,7 +1057,11 @@ class TrainingData(Generic[T]):
         return contracts
 
     def between(self, start: datetime, end: datetime) -> TrainingData[T]:
-        "Only use ground truths with an event timestamp in the range."
+        """
+        Only use ground truths with an event timestamp in the range.
+
+        When the ground truths are corrections, it filters on when the prediction was shown instead.
+        """
         return replace(self, start=start, end=end)
 
     def filter(self, expr: pl.Expr, contract: type | None = None) -> TrainingData[T]:
@@ -993,20 +1105,29 @@ class TrainingData(Generic[T]):
         spine: pl.DataFrame | None = None
         spine_timestamp: str | None = None
         targets: dict[str, str] = {}
+        corrections = self.corrections
+        contracts = self.ground_truth_contracts()
+        if corrections is not None and len(contracts) > 1:
+            raise ValueError(
+                f"'{self.meta.contract.__name__}' has corrected targets in multiple tables "
+                f"{[other.contract.__name__ for other in contracts]}. Use one corrections table."
+            )
 
-        for other in self.ground_truth_contracts():
+        for other in contracts:
             if not other.entity_fields:
                 raise ValueError(
                     f"'{other.contract.__name__}' has no entity keys, and can therefore not be used as a ground truth."
                 )
             df = await store.feature_view(other.name).all().to_polars()
 
+            # Corrections are filtered after they are resolved, as a removed correction
+            # would otherwise turn into an accepted prediction
             for contract, expr in self.filters:
-                if contract is other.contract:
+                if contract is other.contract and corrections is None:
                     df = df.filter(expr)
 
             event = other.event_timestamp_field
-            if event is not None and (self.start or self.end):
+            if corrections is None and event is not None and (self.start or self.end):
                 if self.start:
                     df = df.filter(pl.col(event.name) >= self.start)
                 if self.end:
@@ -1051,6 +1172,17 @@ class TrainingData(Generic[T]):
 
         assert spine is not None
 
+        if corrections is not None:
+            spine = await self._resolve_corrections(spine, spine_timestamp, corrections)
+            if self.start:
+                spine = spine.filter(pl.col(SHOWN_AT) >= self.start)
+            if self.end:
+                spine = spine.filter(pl.col(SHOWN_AT) <= self.end)
+            for _, expr in self.filters:
+                spine = spine.filter(expr)
+            if self.states is not None:
+                spine = spine.filter(pl.col(LABEL_STATE).is_in(list(self.states)))
+
         if self.entities is not None:
             wanted = _to_polars(self.entities)
             join_on = [
@@ -1059,6 +1191,142 @@ class TrainingData(Generic[T]):
             spine = wanted.join(spine, on=join_on, how="left")
 
         return GroundTruthSpine(spine, targets, spine_timestamp)
+
+    async def _resolve_corrections(
+        self,
+        corrections: pl.DataFrame,
+        timestamp: str | None,
+        marker: m.Corrections,
+    ) -> pl.DataFrame:
+        """
+        Turns corrections into one ground truth row per shown prediction.
+
+        Each correction belongs to the latest shown prediction of the entity made before it.
+        The latest correction of a prediction is used. Shown predictions without a correction
+        are accepted after `accept_after`, with the prediction as the ground truth.
+        """
+        meta = self.meta
+        name = meta.contract.__name__
+        if timestamp is None:
+            raise ValueError(
+                f"The ground truths of '{name}' are corrections, and need an EventTimestamp "
+                "to know which prediction they correct."
+            )
+        predicted_at = next((s.name for s in meta.fields_with(m.PredictedAt)), None)
+        if predicted_at is None:
+            raise ValueError(
+                f"'{name}' has corrected targets, and needs a PredictedAt field."
+            )
+        version = next((s.name for s in meta.fields_with(m.ModelVersion)), None)
+        shown = next((s.name for s in meta.fields_with(m.Shown)), None)
+        keys = self.model_store.entity_names
+        targets = list(
+            {ref.column: (spec, ref) for spec, ref in target_fields(meta)}.values()
+        )
+
+        predictions = await self.model_store._stored_predictions(self.predictions)
+        if shown is not None:
+            predictions = predictions.filter(pl.col(shown).fill_null(False))
+        elif version is not None and predictions[version].n_unique() > 1:
+            raise ValueError(
+                f"'{name}' has predictions from multiple model versions, so it is unclear which "
+                "prediction was corrected. Add a `Shown()` field that marks the shown predictions."
+            )
+
+        def shown_value(spec: Any) -> str:
+            return f"{SHOWN_PREFIX}{spec.name}"
+
+        shown_df = (
+            predictions.select(
+                *[pl.col(key) for key in keys],
+                pl.col(predicted_at).alias(SHOWN_AT),
+                (pl.col(version) if version else pl.lit(None, pl.Utf8)).alias(
+                    SHOWN_VERSION
+                ),
+                *[pl.col(spec.name).alias(shown_value(spec)) for spec, _ in targets],
+            )
+            .sort([*keys, SHOWN_AT])
+            .with_row_index(SHOWN_ROW)
+            # A suggestion is replaced by the next one shown for the same entity
+            .with_columns(pl.col(SHOWN_AT).shift(-1).over(keys).alias(NEXT_SHOWN_AT))
+        )
+
+        ts_dtype = shown_df.schema[SHOWN_AT]
+        ts = pl.col(timestamp)
+        if getattr(corrections.schema[timestamp], "time_zone", None) is None:
+            ts = ts.dt.replace_time_zone("UTC")
+        corrections = corrections.with_columns(ts.cast(ts_dtype))
+
+        matched = (
+            corrections.sort(timestamp)
+            .join_asof(
+                shown_df.select(SHOWN_ROW, *keys, SHOWN_AT).sort(SHOWN_AT),
+                left_on=timestamp,
+                right_on=SHOWN_AT,
+                by=keys,
+                strategy="backward",
+            )
+            .filter(pl.col(SHOWN_ROW).is_not_null())
+            .drop([SHOWN_AT, *keys])
+            .group_by(SHOWN_ROW, maintain_order=True)
+            .last()
+            .with_columns(pl.lit(True).alias(HAS_CORRECTION))
+        )
+        resolved = shown_df.join(matched, on=SHOWN_ROW, how="left")
+
+        has_correction = pl.col(HAS_CORRECTION).fill_null(False)
+        unchanged = pl.all_horizontal(
+            [
+                pl.col(ref.column).is_null()
+                | pl.col(ref.column).eq_missing(pl.col(shown_value(spec)))
+                for spec, ref in targets
+            ]
+        )
+        accepted_at = pl.col(SHOWN_AT) + marker.accept_after
+        now = datetime.now(timezone.utc)
+        state = (
+            pl.when(has_correction & unchanged)
+            .then(pl.lit("confirmed"))
+            .when(has_correction)
+            .then(pl.lit("corrected"))
+            .when(accepted_at <= now)
+            .then(pl.lit("accepted"))
+            .otherwise(pl.lit("pending"))
+        )
+        resolved = resolved.with_columns(state.alias(LABEL_STATE))
+        is_pending = pl.col(LABEL_STATE) == "pending"
+
+        # Accepted predictions are labeled when the window closes, or when they are
+        # replaced by a new suggestion, so the label is matched with the shown prediction
+        replaced_at = pl.col(NEXT_SHOWN_AT) - pl.duration(microseconds=1)
+        accepted_ts = (
+            pl.when(pl.col(NEXT_SHOWN_AT).is_not_null() & (replaced_at < accepted_at))
+            .then(replaced_at)
+            .otherwise(accepted_at)
+        )
+        resolved = resolved.with_columns(
+            *[
+                pl.when(is_pending)
+                .then(None)
+                .otherwise(pl.coalesce(pl.col(ref.column), pl.col(shown_value(spec))))
+                .alias(ref.column)
+                for spec, ref in targets
+            ],
+            pl.when(has_correction)
+            .then(pl.col(timestamp))
+            .when(pl.col(LABEL_STATE) == "accepted")
+            .then(accepted_ts)
+            .otherwise(None)
+            .alias(timestamp),
+        )
+        return resolved.drop(
+            [
+                SHOWN_ROW,
+                HAS_CORRECTION,
+                NEXT_SHOWN_AT,
+                *[shown_value(s) for s, _ in targets],
+            ]
+        )
 
     def request(self) -> Any:
         "Describes the returned columns: the model keys, input features, targets and the ground truth timestamp."
@@ -1106,12 +1374,17 @@ class TrainingData(Generic[T]):
 
         async def load() -> pl.LazyFrame:
             ground_truth = await self.ground_truths()
-            df = await self.model_store._load_inputs(
-                ground_truth.frame,
-                self.inputs,
-                event_timestamp_column=ground_truth.event_timestamp,
+            frame = ground_truth.frame
+            # Corrected labels describe the shown prediction, so use the inputs the model saw
+            timestamp = (
+                SHOWN_AT if SHOWN_AT in frame.columns else ground_truth.event_timestamp
             )
-            return df.lazy()
+            df = await self.model_store._load_inputs(
+                frame,
+                self.inputs,
+                event_timestamp_column=timestamp,
+            )
+            return df.drop([c for c in HIDDEN_COLUMNS if c in df.columns]).lazy()
 
         loaded = RetrievalJob.from_lazy_function(load, request)
         targets = {ref.column for _, ref in target_fields(self.meta)}
@@ -1140,12 +1413,30 @@ class TrainingData(Generic[T]):
 
 
 @dataclass
+class _Usage:
+    model_seconds: float
+    total_seconds: float
+    recorded_cost: float | None
+
+
+@dataclass
 class _Evaluated:
     predictions: pl.DataFrame
     truth: pl.DataFrame
     truth_ts: str | None
     joined: pl.DataFrame
+    states: pl.DataFrame | None = None
 
+
+LabelState = Literal["corrected", "confirmed", "accepted", "pending"]
+LABEL_STATE = "label_state"
+SHOWN_AT = "__shown_at"
+SHOWN_VERSION = "__shown_version"
+SHOWN_ROW = "__shown_row"
+SHOWN_PREFIX = "__shown__"
+NEXT_SHOWN_AT = "__next_shown_at"
+HAS_CORRECTION = "__has_correction"
+HIDDEN_COLUMNS = (SHOWN_AT, SHOWN_VERSION)
 
 TRUTH_SUFFIX = "__truth"
 PREDICTION_ROW = "__prediction_row"
@@ -1183,6 +1474,14 @@ class Evaluation(Generic[T]):
     def for_versions(self, *versions: str) -> Evaluation[T]:
         return replace(self, model_versions=list(versions))
 
+    def label_states(self, *states: LabelState) -> Evaluation[T]:
+        "Only evaluate ground truths in the given states, when the ground truths are corrections."
+        return replace(self, ground_truth=self.ground_truth.label_states(*states))
+
+    def corrections_only(self) -> Evaluation[T]:
+        "Only evaluate rows a user changed or re-selected, to avoid counting silence as agreement."
+        return replace(self, ground_truth=self.ground_truth.corrections_only())
+
     def with_features(self, *columns: Any) -> Evaluation[T]:
         """
         Adds columns from other contracts to the evaluation rows, e.g. to group by them,
@@ -1219,34 +1518,8 @@ class Evaluation(Generic[T]):
 
     async def _predictions(self) -> pl.DataFrame:
         "All stored predictions, with a row index."
-        from aligned.model_store import ModelFeatureStore
-        from aligned.sources.in_mem_source import InMemorySource
-
         model_store = self.ground_truth.model_store
-        location = self.meta.location
-        store = model_store.store
-
-        if self.predictions == "online":
-            if location not in store.online_sources:
-                raise ValueError(
-                    f"'{self.meta.contract.__name__}' has no online source to evaluate. "
-                    "Set `online=...` in the @model decorator."
-                )
-            store = store.online()
-
-        source = store.sources.get(location)
-        if isinstance(source, InMemorySource) and source.data.is_empty():
-            # Nothing has been written yet, so the source may not have a usable schema
-            view = model_store.base.model.predictions_view
-            features = [*view.entities, *view.full_schema]
-            if view.event_timestamp:
-                features.append(view.event_timestamp.as_feature())
-            predictions = pl.DataFrame(
-                schema={feature.name: feature.dtype.polars_type for feature in features}
-            )
-        else:
-            base = ModelFeatureStore(model_store.base.model, store)
-            predictions = await base.all_predictions().to_polars()
+        predictions = await model_store._stored_predictions(self.predictions)
 
         if self.model_versions and self.version_column:
             predictions = predictions.filter(
@@ -1256,14 +1529,20 @@ class Evaluation(Generic[T]):
 
     async def _ground_truths(
         self, predictions: pl.DataFrame
-    ) -> tuple[pl.DataFrame, str | None]:
+    ) -> tuple[pl.DataFrame, str | None, pl.DataFrame | None]:
         """
         Ground truths keyed by the model's entity keys, where colliding columns are suffixed.
-        Returns the frame and the name of its event timestamp column.
+        Returns the frame, the name of its event timestamp column, and the label state
+        of every shown prediction when the ground truths are corrections.
         """
         keys = self.ground_truth.model_store.entity_names
         truth = await self.ground_truth.ground_truths()
-        frame = truth.frame.rename(
+        states = None
+        if LABEL_STATE in truth.frame.columns:
+            states = truth.frame.select(SHOWN_VERSION, LABEL_STATE)
+        frame = truth.frame.drop(
+            [c for c in HIDDEN_COLUMNS if c in truth.frame.columns]
+        ).rename(
             {
                 column: f"{column}{TRUTH_SUFFIX}"
                 for column in truth.frame.columns
@@ -1282,7 +1561,7 @@ class Evaluation(Generic[T]):
         if timestamp is not None and timestamp not in frame.columns:
             timestamp = f"{timestamp}{TRUTH_SUFFIX}"
         if timestamp is None or timestamp not in frame.columns:
-            return frame, None
+            return frame, None, states
 
         predicted_at = self.predicted_at_column
         if predicted_at and predicted_at in predictions.columns:
@@ -1292,13 +1571,13 @@ class Evaluation(Generic[T]):
             if getattr(frame.schema[timestamp], "time_zone", None) is None:
                 column = column.dt.replace_time_zone("UTC")
             frame = frame.with_columns(column.cast(dtype))
-        return frame, timestamp
+        return frame, timestamp, states
 
     async def _evaluate(self) -> _Evaluated:
         "Loads the predictions and ground truths, and joins them."
         model_store = self.ground_truth.model_store
         predictions = await self._predictions()
-        truth, truth_ts = await self._ground_truths(predictions)
+        truth, truth_ts, states = await self._ground_truths(predictions)
 
         keys = model_store.entity_names
         version = self.version_column
@@ -1353,7 +1632,7 @@ class Evaluation(Generic[T]):
         ]
         first = [*by, *[c for c in prediction_columns if c not in by]]
         joined = joined.select([*first, *[c for c in joined.columns if c not in first]])
-        return _Evaluated(predictions, truth, truth_ts, joined)
+        return _Evaluated(predictions, truth, truth_ts, joined, states)
 
     async def coverage(
         self, by: Any | Sequence[Any] | None | EllipsisType = ...
@@ -1376,13 +1655,13 @@ class Evaluation(Generic[T]):
             by: Prediction columns to group by. Defaults to the model version column.
         """
         predictions = await self._predictions()
-        truth, truth_ts = await self._ground_truths(predictions)
+        truth, truth_ts, states = await self._ground_truths(predictions)
         group_columns = self._coverage_columns(by, predictions)
         if group_columns is None:
             raise ValueError(
                 f"Coverage can only be grouped by prediction columns: {predictions.columns}"
             )
-        return self._coverage(predictions, truth, truth_ts, group_columns)
+        return self._coverage(predictions, truth, truth_ts, group_columns, states)
 
     def _coverage_columns(self, by: Any, predictions: pl.DataFrame) -> list[str] | None:
         "The group columns for coverage, or None when they are not all prediction columns."
@@ -1406,6 +1685,7 @@ class Evaluation(Generic[T]):
         truth: pl.DataFrame,
         truth_ts: str | None,
         group_columns: list[str],
+        states: pl.DataFrame | None = None,
     ) -> pl.DataFrame:
         keys = self.ground_truth.model_store.entity_names
         predicted_at = self.predicted_at_column
@@ -1448,10 +1728,77 @@ class Evaluation(Generic[T]):
             pl.len().alias("n_predictions"),
             pl.col(IS_LABELED).sum().alias("n_labeled"),
             pl.col(IS_LABELED).mean().alias("label_coverage"),
+            *self._usage_aggregations(predictions),
         ]
         if not group_columns:
-            return labeled.select(aggregations)
-        return labeled.group_by(group_columns).agg(aggregations).sort(group_columns)
+            coverage = labeled.select(aggregations)
+        else:
+            coverage = (
+                labeled.group_by(group_columns).agg(aggregations).sort(group_columns)
+            )
+
+        state_counts = self._state_counts(states, group_columns)
+        if state_counts is None:
+            return coverage
+        if not group_columns:
+            return pl.concat([coverage, state_counts], how="horizontal")
+        # Only the shown version has label states, so other versions get nulls
+        return coverage.join(state_counts, on=group_columns, how="left")
+
+    def _usage_aggregations(self, predictions: pl.DataFrame) -> list[pl.Expr]:
+        "Latency percentiles and costs over every prediction, labeled or not."
+        aggregations: list[pl.Expr] = []
+        for spec in self.meta.fields_with(m.Latency):
+            if spec.name in predictions.columns:
+                column = pl.col(spec.name)
+                aggregations.extend(
+                    [
+                        column.mean().alias(f"{spec.name}_mean"),
+                        column.quantile(0.5).alias(f"{spec.name}_p50"),
+                        column.quantile(0.95).alias(f"{spec.name}_p95"),
+                    ]
+                )
+        for spec in self.meta.fields_with(m.Cost):
+            if spec.name in predictions.columns:
+                column = pl.col(spec.name)
+                aggregations.extend(
+                    [
+                        column.sum().alias(f"{spec.name}_total"),
+                        column.mean().alias(f"{spec.name}_mean"),
+                    ]
+                )
+        return aggregations
+
+    def _state_counts(
+        self, states: pl.DataFrame | None, group_columns: list[str]
+    ) -> pl.DataFrame | None:
+        "Counts of every label state among the shown predictions."
+        version = self.version_column
+        if states is None or not set(group_columns).issubset({version}):
+            return None
+        if self.model_versions:
+            states = states.filter(pl.col(SHOWN_VERSION).is_in(self.model_versions))
+
+        state = pl.col(LABEL_STATE)
+        resolved = (state != "pending").sum()
+        aggregations = [
+            (state == "pending").sum().alias("n_pending"),
+            (state == "corrected").sum().alias("n_corrected"),
+            (state == "confirmed").sum().alias("n_confirmed"),
+            (state == "accepted").sum().alias("n_accepted"),
+            pl.when(resolved > 0)
+            .then(state.is_in(["accepted", "confirmed"]).sum() / resolved)
+            .otherwise(None)
+            .alias("acceptance_rate"),
+        ]
+        if not group_columns:
+            return states.select(aggregations)
+        return (
+            states.rename({SHOWN_VERSION: group_columns[0]})
+            .with_columns(pl.col(group_columns[0]).cast(pl.Utf8))
+            .group_by(group_columns)
+            .agg(aggregations)
+        )
 
     def _truth_column(self, df: pl.DataFrame, ground_truth: ColumnRef[Any]) -> str:
         "The name of a ground truth column in the evaluation frame."
@@ -1635,6 +1982,7 @@ class Evaluation(Generic[T]):
                 evaluated.truth,
                 evaluated.truth_ts,
                 coverage_columns,
+                evaluated.states,
             )
             if not coverage_columns:
                 result = pl.concat([coverage, result], how="horizontal")
@@ -1648,9 +1996,7 @@ class Evaluation(Generic[T]):
 
             first = [
                 *coverage_columns,
-                "n_predictions",
-                "n_labeled",
-                "label_coverage",
+                *[c for c in coverage.columns if c not in coverage_columns],
                 "n",
             ]
             result = result.select(

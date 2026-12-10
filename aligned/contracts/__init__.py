@@ -33,6 +33,8 @@ from aligned.contracts.metrics import (
 from aligned.contracts.markers import (
     Actor,
     Classification,
+    Corrections,
+    Cost,
     CreatedBy,
     Dtype,
     EntityKey,
@@ -44,6 +46,7 @@ from aligned.contracts.markers import (
     Int16,
     Int32,
     Int64,
+    Latency,
     Marker,
     ModelVersion,
     PredictedAt,
@@ -53,6 +56,7 @@ from aligned.contracts.markers import (
     RecScore,
     References,
     Regression,
+    Shown,
     UInt8,
     UInt16,
     UInt32,
@@ -62,6 +66,7 @@ from aligned.contracts.markers import (
     VerifiedAt,
     VerifiedBy,
 )
+from aligned.contracts.usage import record_cost
 from aligned.contracts.store import (
     ContractModelStore,
     Evaluation,
@@ -75,6 +80,8 @@ from aligned.contracts.store import (
 __all__ = [
     "Actor",
     "Classification",
+    "Corrections",
+    "Cost",
     "ColumnRef",
     "ContractIssue",
     "ContractMeta",
@@ -91,6 +98,7 @@ __all__ = [
     "Int16",
     "Int32",
     "Int64",
+    "Latency",
     "Marker",
     "Metric",
     "MetricNotApplicable",
@@ -104,6 +112,7 @@ __all__ = [
     "RecScore",
     "References",
     "Regression",
+    "Shown",
     "TableStore",
     "TargetData",
     "TrainingData",
@@ -123,5 +132,6 @@ __all__ = [
     "metric",
     "model",
     "predict",
+    "record_cost",
     "table",
 ]

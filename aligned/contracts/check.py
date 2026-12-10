@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Literal, Sequence, get_args, get_origin
 
 from aligned.contracts import markers as m
-from aligned.contracts.col import ColumnRef, model_field_names
+from aligned.contracts.col import ColumnRef, as_column_ref, model_field_names
 from aligned.contracts.decorators import ContractMeta, aligned_meta
 from aligned.contracts.compile import indexed_metadata_names
 from aligned.contracts.introspect import FieldSpec, infer_dtype_name
@@ -186,9 +186,82 @@ class _Checker:
         except ValueError as error:
             self.error(model, None, str(error))
 
+    def check_usage(self, meta: ContractMeta) -> None:
+        for marker in (m.Latency, m.Cost):
+            for spec in meta.fields_with(marker):
+                if spec.annotation not in (float, int):
+                    self.error(
+                        meta, spec.name, f"A {marker.__name__} field must be a float"
+                    )
+        for spec in meta.fields_with(m.Cost):
+            cost = spec.require(m.Cost)
+            if not (cost.per_row or cost.per_call) and not spec.is_optional:
+                self.warn(
+                    meta,
+                    spec.name,
+                    "The cost is unknown unless the model calls `record_cost(...)` or returns it, "
+                    "so make the field optional or set `per_row` / `per_call`",
+                )
+
+    def check_corrections(self, meta: ContractMeta) -> None:
+        for spec in meta.fields_with(m.Shown):
+            if spec.annotation is not bool:
+                self.error(meta, spec.name, "A Shown field must be a bool")
+
+        corrected = meta.fields_with(m.Corrections)
+        if not corrected:
+            return
+
+        targets = [
+            spec
+            for spec in meta.fields
+            if spec.has(m.Regression) or spec.has(m.Classification)
+        ]
+        for spec in corrected:
+            if not (spec.has(m.Regression) or spec.has(m.Classification)):
+                self.error(
+                    meta,
+                    spec.name,
+                    "Corrections needs a Regression or Classification target on the same field",
+                )
+        for spec in targets:
+            if not spec.has(m.Corrections):
+                self.error(
+                    meta,
+                    spec.name,
+                    "Either every target or no target can be corrections, as the corrections "
+                    "decide which rows exist",
+                )
+        if not meta.fields_with(m.PredictedAt):
+            self.error(
+                meta,
+                None,
+                "Corrections need a PredictedAt field to match them with predictions",
+            )
+
+        tables = []
+        for spec in targets:
+            marker = spec.marker(m.Regression) or spec.marker(m.Classification)
+            other = (
+                aligned_meta(as_column_ref(marker.target).contract) if marker else None
+            )
+            if other is not None and not any(t is other for t in tables):
+                tables.append(other)
+        if len(tables) > 1:
+            self.error(meta, None, "Corrected targets must use one corrections table")
+        for other in tables:
+            if other.event_timestamp_field is None:
+                self.error(
+                    meta,
+                    None,
+                    f"The corrections table '{other.contract.__name__}' needs an EventTimestamp",
+                )
+
     def check_model(self, meta: ContractMeta) -> None:
         if not meta.entity_fields:
             self.error(meta, None, "A model output needs at least one entity key")
+        self.check_corrections(meta)
+        self.check_usage(meta)
 
         for version, refs in meta.inputs.items():
             for ref in refs:
